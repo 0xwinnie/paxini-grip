@@ -1346,6 +1346,6 @@ def baker_root_cause_diagnosis(
     sb_txt = f"{sb:.0f}%" if math.isfinite(sb) else "high"
     crk_txt = f" + {crk:.1f} crisp crust micro-fractures" if math.isfinite(crk) and crk >= 0.5 else ""
     return (
-        f"Optimal gluten spring-back ({sb_txt} bounce-back{crk_txt}) — non-destructive AACC/TPA check passed; "
+        f"Optimal gluten spring-back ({sb_txt} bounce-back{crk_txt}) — non-destructive press & bounce-back check passed; "
         "batch cleared for packaging."
     )

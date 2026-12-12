@@ -229,25 +229,14 @@ def build_mapper_blueprint(
     with_camera: bool = False,
     replay_mode: bool = False,
 ):
-    """3-column Industrial Vision+Tactile Digital Twin, Golden TPA Envelope & 72h Shelf-Life Blueprint."""
+    """3-column Rerun Blueprint: Vision+QA | 3D Bread Twin + Dual Fingertip Domes | Live Force/Shear/Area."""
     _, rrb = _import_rerun()
 
     voxel_view = rrb.Spatial3DView(
         origin="slam/voxels",
-        name="Live Deformable 3D Bread Digital Twin (91 Hz Tactile)",
+        name="3D Bread Tactile Map (Live Squish & Carve)",
         background=(14, 16, 20),
         line_grid=rrb.LineGrid3D(visible=True),
-    )
-
-    hyst_view = rrb.Spatial2DView(
-        origin="signals/hysteresis",
-        name="TPA Hysteresis Loop vs. Golden Fresh Envelope",
-        background=(14, 17, 22),
-    )
-    shelf_view = rrb.Spatial2DView(
-        origin="signals/shelf_life",
-        name="72h Avrami Shelf-Life & Staling Forecast",
-        background=(14, 17, 22),
     )
 
     dome_views = rrb.Horizontal(
@@ -262,57 +251,39 @@ def build_mapper_blueprint(
         ]
     )
 
-    center_col = rrb.Vertical(voxel_view, dome_views, row_shares=[0.63, 0.37])
+    center_col = rrb.Vertical(voxel_view, dome_views, row_shares=[0.62, 0.38])
 
-    if replay_mode:
-        left_col = rrb.Vertical(
-            rrb.TextDocumentView(origin="slam/summary", name="AACC / TPA Freshness & Baker Diagnosis"),
-            hyst_view,
-            row_shares=[0.54, 0.46],
-        )
-        right_col = rrb.Vertical(
-            shelf_view,
-            rrb.TextDocumentView(origin="slam/fingers", name="Factory Batch QA Ledger & ROI"),
-            rrb.TimeSeriesView(origin="signals/fz", name="Recorded GEN4 Peak Fz & Bounce-Back"),
-            row_shares=[0.36, 0.34, 0.30],
-        )
-        return rrb.Blueprint(
-            rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.29, 0.43, 0.28]),
-            rrb.BlueprintPanel(state="collapsed"),
-            rrb.SelectionPanel(state="collapsed"),
-        )
+    fz_view = rrb.TimeSeriesView(origin="signals/fz", name="Fz · Normal Force & Crust Crackle (N)")
+    shear_view = rrb.TimeSeriesView(origin="signals/shear", name="Fxy · 3-Axis Crust Shear (N)")
+    area_view = rrb.TimeSeriesView(origin="signals/area", name="Contact Area (mm²)")
 
     if with_camera:
         left_col = rrb.Vertical(
-            rrb.Spatial2DView(origin="vision/camera", name="Live AR Inspection · Tracked Bread & Targets"),
-            hyst_view,
-            row_shares=[0.54, 0.46],
+            rrb.Spatial2DView(origin="vision/camera", name="Live Camera · Bread Detection & QA Pins"),
+            rrb.TextDocumentView(origin="slam/summary", name="Camera Sees vs. Paxini Feels · Bread QA"),
+            row_shares=[0.50, 0.50],
         )
         right_col = rrb.Vertical(
-            rrb.TextDocumentView(origin="slam/summary", name="AACC / TPA Freshness & Baker Diagnosis"),
-            shelf_view,
-            rrb.TextDocumentView(origin="slam/fingers", name="Factory Batch QA Ledger & ROI"),
-            row_shares=[0.42, 0.30, 0.28],
+            rrb.TextDocumentView(origin="slam/fingers", name="Batch Yield & Live Fingertips (85-Taxel)"),
+            fz_view,
+            shear_view,
+            area_view,
+            row_shares=[0.28, 0.24, 0.24, 0.24],
         )
         return rrb.Blueprint(
-            rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.28, 0.43, 0.29]),
+            rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.28, 0.44, 0.28]),
             rrb.BlueprintPanel(state="collapsed"),
             rrb.SelectionPanel(state="collapsed"),
         )
 
     left_col = rrb.Vertical(
-        rrb.TextDocumentView(origin="slam/summary", name="AACC / TPA Freshness & Baker Diagnosis"),
-        hyst_view,
-        row_shares=[0.56, 0.44],
+        rrb.TextDocumentView(origin="slam/summary", name="Bread QA Verdict & Tactile Metrics"),
+        rrb.TextDocumentView(origin="slam/fingers", name="Batch Yield & Live Fingertips (85-Taxel)"),
+        row_shares=[0.60, 0.40],
     )
-    right_col = rrb.Vertical(
-        shelf_view,
-        rrb.TextDocumentView(origin="slam/fingers", name="Factory Batch QA Ledger & ROI"),
-        rrb.TimeSeriesView(origin="signals/fz", name="Fz · 91 Hz Normal Force (N)"),
-        row_shares=[0.36, 0.34, 0.30],
-    )
+    right_col = rrb.Vertical(fz_view, shear_view, area_view, row_shares=[0.34, 0.33, 0.33])
     return rrb.Blueprint(
-        rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.29, 0.44, 0.27]),
+        rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.28, 0.45, 0.27]),
         rrb.BlueprintPanel(state="collapsed"),
         rrb.SelectionPanel(state="collapsed"),
     )
@@ -412,30 +383,28 @@ def format_slam_summary_md(
     vis_ok = vision_det.visual_ok if (vision_det is not None and vision_det.has_bread) else None
     bi_val = vision_det.browning_index if (vision_det is not None and vision_det.has_bread) else float("nan")
     diagnosis = baker_root_cause_diagnosis(summary, visual_ok=vis_ok, browning_index=bi_val)
-    golden_line = compare_to_golden(summary, golden)["delta_line"] if golden is not None else ""
-    route_line = forecast.routing_action if forecast is not None else "Waiting for press to forecast 72h shelf-life"
+    golden_line = compare_to_golden(summary, golden)["delta_line"] if (golden is not None and golden.is_custom) else ""
 
     lines.extend([
         score_hdr,
-        f"**Verdict:** {summary['qa_label']} · **Est. Age:** `{est_age}`",
-        f"**Supply-Chain Routing:** {route_line}",
+        f"**Verdict:** {summary['qa_label']}",
     ])
     if golden_line:
-        lines.append(f"**Golden Reference:** {golden_line}")
+        lines.append(f"**vs. Fresh Baseline:** {golden_line}")
     lines.extend([
         "",
         gate_banner,
         state_line,
-        f"**Map Coverage:** `{cov:.0f}%` (`{summary['explored_cols']}/{summary['total_cols']}` pts · `{grasps}` grasps · `{rejected}` ignored)",
+        f"**Map Coverage:** `{cov:.0f}%` (`{summary['explored_cols']}/{summary['total_cols']}` pts · `{grasps}` presses · `{rejected}` ignored)",
         "",
-        "| AACC / TPA Metric | Live Value | Target |",
+        "| Tactile Metric | Live Value | Fresh Target |",
         "| :--- | :---: | :---: |",
-        f"| Bounce-Back (Resilience) | `{f'{sb:.0f}%' if math.isfinite(sb) else '—'}` | `≥ 55%` |",
-        f"| Double-Bite Springiness | `{f'{tpa_sp:.0f}%' if math.isfinite(tpa_sp) else 'press 2×'}` | `≥ 65%` |",
-        f"| Crumb Yield (Firmness) | `{f'{comp_m:.0f} mm²/N' if math.isfinite(comp_m) else '—'}` | `18–120` |",
+        f"| Bounce-Back (Recovery) | `{f'{sb:.0f}%' if math.isfinite(sb) else '—'}` | `≥ 55%` |",
+        f"| 2-Press Recovery | `{f'{tpa_sp:.0f}%' if math.isfinite(tpa_sp) else 'press 2×'}` | `≥ 65%` |",
+        f"| Softness (Area / Force) | `{f'{comp_m:.0f} mm²/N' if math.isfinite(comp_m) else '—'}` | `18–120` |",
         f"| Crust Crackle Drops | `{f'{crk_m:.1f}' if math.isfinite(crk_m) else '—'}` | `≥ 1 (crust)` |",
         "",
-        f"**Master Baker Diagnosis:** {diagnosis}",
+        f"**Diagnosis:** {diagnosis}",
         f"**Product:** **{bread_title}**",
     ])
     if vision_det is None:
@@ -459,15 +428,13 @@ def format_fingers_md(
     batch_ledger: Optional[List[Dict[str, object]]] = None,
 ) -> str:
     lines: List[str] = []
-    roi = compute_factory_roi(batch_ledger or [])
     if batch_ledger:
-        n_tot = int(roi["n_inspected"])
-        n_pass = int(roi["n_pass"])
+        n_tot = len(batch_ledger)
+        n_pass = sum(1 for r in batch_ledger if r.get("qa_code") == "PASS")
+        yld = 100.0 * n_pass / max(1, n_tot)
         lines.extend([
-            f"### Factory Batch Ledger · Yield `{roi['yield_pct']:.0f}%` (`{n_pass}/{n_tot} PASS`)",
-            f"**Est. Line ROI:** `${roi['total_roi_usd_yr']:,.0f}/yr` "
-            f"(`$${roi['destructive_saved_usd_yr']:,.0f}` lab waste + `$${roi['spoilage_saved_usd_yr']:,.0f}` spoilage)".replace("$$", "$"),
-            "| # | Bread | Fresh | Bounce | Verdict |",
+            f"### Batch Yield: `{yld:.0f}%` (`{n_pass}/{n_tot} PASS`)",
+            "| # | Bread | Freshness | Bounce | Verdict |",
             "| :---: | :--- | :---: | :---: | :---: |",
         ])
         for row in batch_ledger[-6:]:
@@ -477,15 +444,12 @@ def format_fingers_md(
             )
         lines.append("")
     else:
-        lines.extend([
-            f"**Projected Line ROI (1,200 loaves/h):** `${roi['total_roi_usd_yr']:,.0f}/yr` (non-destructive QA)",
-            "*Swap to a 2nd bread to archive Loaf #1 into the live Batch Ledger.*",
-            "",
-        ])
+        lines.append("*Batch Ledger: swap to a 2nd bread to log Loaf #1 automatically.*")
+        lines.append("")
 
     if finger_specs and metrics_by_name:
         lines.extend([
-            "| Finger (85-Taxel) | Fz (N) | kPa | Area | mm²/N | Shear μ |",
+            "| Finger (85-Taxel) | Fz (N) | Peak kPa | Area mm² | mm²/N | Shear μ |",
             "| :--- | :---: | :---: | :---: | :---: | :---: |",
         ])
         for idx, (name, _) in enumerate(finger_specs):
@@ -1110,6 +1074,8 @@ def run_mapper(
         for idx, (name, slug) in enumerate(finger_specs):
             col = finger_palette[idx % len(finger_palette)]
             rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=2.0), static=True)
+            rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
+            rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
             rr.log(f"signals/compliance/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
             coords = coords_by_name[name]
             rr.log(
@@ -1659,8 +1625,12 @@ def run_replay(
         make_active=True,
         make_default=True,
     )
-    rr.log("signals/fz/recorded", rr.SeriesLines(colors=(68, 206, 188), names="Recorded Peak Fz (N)", widths=2.2), static=True)
-    rr.log("signals/fz/bounce_scaled", rr.SeriesLines(colors=(56, 189, 248), names="Bounce-Back (% / 25)", widths=1.8), static=True)
+    finger_palette = [(68, 206, 188), (245, 180, 72)]
+    for idx, (name, slug) in enumerate(finger_specs):
+        col = finger_palette[idx % len(finger_palette)]
+        rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=2.2), static=True)
+        rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
+        rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
 
     # Initialize both 85-taxel curved PXSR-STDDP03E fingertip domes for replay visualization
     coords_by_name: Dict[str, np.ndarray] = {}
@@ -1821,11 +1791,6 @@ def run_replay(
                 ref_compliance=golden_ref.ref_compliance_mm2_per_n,
             )
             _log_voxel_map(rr, vmap, all_names, [], False)
-            _log_hysteresis_loop(rr, samples, springback_pct=ft.springback_pct, in_contact=False, golden=golden_ref)
-            _log_shelf_life_forecast(rr, latest_forecast)
-            rr.log("signals/fz/recorded", rr.Scalars(ft.peak_fz_n))
-            if math.isfinite(ft.springback_pct):
-                rr.log("signals/fz/bounce_scaled", rr.Scalars(ft.springback_pct / 25.0))
             rr.log(
                 "slam/summary",
                 rr.TextDocument(

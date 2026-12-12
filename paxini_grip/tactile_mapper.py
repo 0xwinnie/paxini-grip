@@ -250,28 +250,6 @@ def build_mapper_blueprint(
         background=(14, 17, 22),
     )
 
-    if replay_mode:
-        center_col = rrb.Vertical(
-            voxel_view,
-            rrb.TimeSeriesView(origin="signals/fz", name="Recorded GEN4 Peak Fz & Bounce-Back"),
-            row_shares=[0.66, 0.34],
-        )
-        left_col = rrb.Vertical(
-            rrb.TextDocumentView(origin="slam/summary", name="AACC / TPA Freshness & Baker Diagnosis"),
-            hyst_view,
-            row_shares=[0.54, 0.46],
-        )
-        right_col = rrb.Vertical(
-            shelf_view,
-            rrb.TextDocumentView(origin="slam/fingers", name="Factory Batch QA Ledger & ROI"),
-            row_shares=[0.50, 0.50],
-        )
-        return rrb.Blueprint(
-            rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.30, 0.42, 0.28]),
-            rrb.BlueprintPanel(state="collapsed"),
-            rrb.SelectionPanel(state="collapsed"),
-        )
-
     dome_views = rrb.Horizontal(
         *[
             rrb.Spatial3DView(
@@ -285,6 +263,24 @@ def build_mapper_blueprint(
     )
 
     center_col = rrb.Vertical(voxel_view, dome_views, row_shares=[0.63, 0.37])
+
+    if replay_mode:
+        left_col = rrb.Vertical(
+            rrb.TextDocumentView(origin="slam/summary", name="AACC / TPA Freshness & Baker Diagnosis"),
+            hyst_view,
+            row_shares=[0.54, 0.46],
+        )
+        right_col = rrb.Vertical(
+            shelf_view,
+            rrb.TextDocumentView(origin="slam/fingers", name="Factory Batch QA Ledger & ROI"),
+            rrb.TimeSeriesView(origin="signals/fz", name="Recorded GEN4 Peak Fz & Bounce-Back"),
+            row_shares=[0.36, 0.34, 0.30],
+        )
+        return rrb.Blueprint(
+            rrb.Horizontal(left_col, center_col, right_col, column_shares=[0.29, 0.43, 0.28]),
+            rrb.BlueprintPanel(state="collapsed"),
+            rrb.SelectionPanel(state="collapsed"),
+        )
 
     if with_camera:
         left_col = rrb.Vertical(
@@ -1666,6 +1662,45 @@ def run_replay(
     rr.log("signals/fz/recorded", rr.SeriesLines(colors=(68, 206, 188), names="Recorded Peak Fz (N)", widths=2.2), static=True)
     rr.log("signals/fz/bounce_scaled", rr.SeriesLines(colors=(56, 189, 248), names="Bounce-Back (% / 25)", widths=1.8), static=True)
 
+    # Initialize both 85-taxel curved PXSR-STDDP03E fingertip domes for replay visualization
+    coords_by_name: Dict[str, np.ndarray] = {}
+    normals_by_name: Dict[str, np.ndarray] = {}
+    metrics_by_name: Dict[str, Dict[str, float]] = {}
+    zero_85 = [(0, 0, 0)] * 85
+    for name, slug in finger_specs:
+        coords, _ = resolve_surface_coords(85, None)
+        coords_by_name[name] = coords
+        normals_by_name[name] = compute_dome_normals(coords)
+        rr.log(
+            f"sensor/{slug}/surface/shell",
+            rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
+            static=True,
+        )
+        m0 = compute_contact_metrics(coords, 0.0, 0.0, 0.0, zero_85, 85)
+        metrics_by_name[name] = m0
+        log_finger_frame(rr, slug, coords, normals_by_name[name], m0, zero_85, show_arrows=True)
+
+    def _project_recorded_taxels(ev_rec: Dict[str, object], coords: np.ndarray, ft_rec: FingerTouchFeatures) -> List[Tuple[int, int, int]]:
+        raw_tax = ev_rec.get("peak_taxels")
+        if isinstance(raw_tax, list) and len(raw_tax) == len(coords):
+            return [(int(p[0]), int(p[1]), int(p[2])) for p in raw_tax]
+        # Map recorded real contact area & peak force onto the 85-taxel curved dome surface
+        n_active = max(4, min(len(coords), int(round(ft_rec.contact_area_mm2 / 1.9))))
+        peak_lsb = max(6, min(140, int(round(ft_rec.peak_fz_n * 22.0))))
+        shear_lsb = int(round(min(35.0, ft_rec.shear_ratio_mu * peak_lsb * 0.25)))
+        apex = coords[int(np.argmax(coords[:, 2]))]
+        dists = np.linalg.norm(coords - apex, axis=1)
+        order = np.argsort(dists)
+        r_cut = float(dists[order[min(n_active - 1, len(coords) - 1)]]) + 1e-6
+        pts_out: List[Tuple[int, int, int]] = []
+        for d in dists:
+            if d <= r_cut:
+                w = max(0.15, math.cos(0.5 * math.pi * min(1.0, d / r_cut)))
+                pts_out.append((int(round(shear_lsb * w)), 0, max(2, int(round(peak_lsb * w)))))
+            else:
+                pts_out.append((0, 0, 0))
+        return pts_out
+
     vmap = ColumnCarvingBreadMap()
     batch_ledger: List[Dict[str, object]] = []
     recorded_curves: List[Tuple[List[float], List[float], List[float], List[float]]] = []
@@ -1753,12 +1788,17 @@ def run_replay(
             if norm_c is not None:
                 recorded_curves.append(norm_c)
 
-            # Frame A: Active press indentation on the 3D Digital Twin
+            # Frame A: Active press indentation on the 3D Digital Twin + live 85-taxel fingertip dome!
             rr.set_time("session_s", duration=t_sim)
+            active_pts = _project_recorded_taxels(ev, coords_by_name["Ring-Tip"], ft)
+            fx_rec = float(ft.shear_ratio_mu * ft.peak_fz_n * 0.35)
+            m_act = compute_contact_metrics(coords_by_name["Ring-Tip"], fx_rec, 0.0, ft.peak_fz_n, active_pts, 85)
+            metrics_by_name["Ring-Tip"] = m_act
+            log_finger_frame(rr, "ring_tip", coords_by_name["Ring-Tip"], normals_by_name["Ring-Tip"], m_act, active_pts, show_arrows=True)
             _log_voxel_map(
                 rr, vmap, all_names, ["Ring-Tip"], False,
                 live_contact=(cx, cy, ft.peak_fz_n),
-                live_force_vec=(0.15 * ft.peak_fz_n, 0.0, ft.peak_fz_n),
+                live_force_vec=(fx_rec, 0.0, ft.peak_fz_n),
             )
             _log_hysteresis_loop(rr, samples[: max(3, len(samples) // 2)], in_contact=True, golden=golden_ref)
             if step_delay > 0:
@@ -1767,6 +1807,9 @@ def run_replay(
             # Frame B: Release + bounce-back + carve QA + update 72h Avrami forecast
             t_sim += max(0.35, min(1.5, ft.contact_duration_s))
             rr.set_time("session_s", duration=t_sim)
+            m_idle = compute_contact_metrics(coords_by_name["Ring-Tip"], 0.0, 0.0, 0.0, zero_85, 85)
+            metrics_by_name["Ring-Tip"] = m_idle
+            log_finger_frame(rr, "ring_tip", coords_by_name["Ring-Tip"], normals_by_name["Ring-Tip"], m_idle, zero_85, show_arrows=True)
             summary = vmap.record_grasp(
                 [ft], all_finger_names=all_names, override_xy_mm=(cx, cy), vision_confirmed_bread=True
             )
@@ -1795,7 +1838,7 @@ def run_replay(
             )
             rr.log(
                 "slam/fingers",
-                rr.TextDocument(format_fingers_md([], {}, batch_ledger), media_type="text/markdown"),
+                rr.TextDocument(format_fingers_md(finger_specs, metrics_by_name, batch_ledger), media_type="text/markdown"),
             )
             if step_delay > 0:
                 time.sleep(step_delay)
@@ -1814,7 +1857,7 @@ def run_replay(
             "qa_code": str(final.get("qa_code", "PASS")),
         })
         rr.set_time("session_s", duration=t_sim + 0.2)
-        rr.log("slam/fingers", rr.TextDocument(format_fingers_md([], {}, batch_ledger), media_type="text/markdown"))
+        rr.log("slam/fingers", rr.TextDocument(format_fingers_md(finger_specs, metrics_by_name, batch_ledger), media_type="text/markdown"))
         print(
             f"Replay complete: {final['grasp_count']} real grasps | Freshness {fr:.0f}/100 | "
             f"Shelf-Life: {latest_forecast.remaining_shelf_life_h:.0f}h left | {final['qa_label']}"

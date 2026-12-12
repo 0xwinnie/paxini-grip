@@ -254,8 +254,8 @@ def build_mapper_blueprint(
         *[
             rrb.Spatial3DView(
                 origin=f"sensor/{slug}/surface",
-                name=f"F{idx + 1} · {name} (85 Taxels)",
-                background=(18, 20, 24),
+                name=f"S{idx + 1} | {name} (DP-S2716 · 85 Taxels)",
+                background=(11, 12, 16),
                 line_grid=rrb.LineGrid3D(visible=False),
             )
             for idx, (name, slug) in enumerate(finger_specs)
@@ -1112,11 +1112,7 @@ def run_mapper(
             rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=2.0), static=True)
             rr.log(f"signals/compliance/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
             coords = coords_by_name[name]
-            rr.log(
-                f"sensor/{slug}/surface/shell",
-                rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
-                static=True,
-            )
+            rr.log(f"sensor/{slug}/surface", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
             zero_pts = [(0, 0, 0)] * n_pts_by_name[name]
             m = compute_contact_metrics(coords, 0.0, 0.0, 0.0, zero_pts, n_pts_by_name[name])
             metrics_by_name[name] = m
@@ -1671,11 +1667,7 @@ def run_replay(
         coords, _ = resolve_surface_coords(85, None)
         coords_by_name[name] = coords
         normals_by_name[name] = compute_dome_normals(coords)
-        rr.log(
-            f"sensor/{slug}/surface/shell",
-            rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
-            static=True,
-        )
+        rr.log(f"sensor/{slug}/surface", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
         m0 = compute_contact_metrics(coords, 0.0, 0.0, 0.0, zero_85, 85)
         metrics_by_name[name] = m0
         log_finger_frame(rr, slug, coords, normals_by_name[name], m0, zero_85, show_arrows=True)

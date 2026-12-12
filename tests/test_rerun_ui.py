@@ -51,24 +51,3 @@ def test_score_press_episode_and_markdown():
     s["id"], s2["id"] = "#1", "#2"
     md = rerun_ui.format_qa_markdown([s, s2], v2)
     assert "WARN — Hollow / Uneven Crumb" in md and "Yield:" in md
-
-
-def test_paxini_dp_s2716_capsule_field_and_moments():
-    import rerun as rr
-
-    cap_pos, cap_nrm = rerun_ui.build_paxini_capsule_field()
-    assert cap_pos.shape[0] > 600 and cap_pos.shape[1] == 3
-    np.testing.assert_allclose(np.linalg.norm(cap_nrm, axis=1), 1.0, atol=1e-4)
-    # Exact 27 x 16 x 13 mm capsule envelope
-    assert float(cap_pos[:, 1].max() - cap_pos[:, 1].min()) == pytest.approx(27.0, abs=0.5)
-    assert float(cap_pos[:, 0].max() - cap_pos[:, 0].min()) == pytest.approx(16.0, abs=0.5)
-    assert float(cap_pos[:, 2].max() - cap_pos[:, 2].min()) == pytest.approx(13.0, abs=0.5)
-
-    coords, _ = rerun_ui.resolve_surface_coords(85)
-    normals = rerun_ui.compute_dome_normals(coords)
-    pts = [(0, 0, 0)] * 70 + [(3, -2, 18)] * 15
-    m = rerun_ui.compute_contact_metrics(coords, 0.4, -0.2, 2.5, pts, 85)
-    assert "mx_nmm" in m and "my_nmm" in m and "mz_nmm" in m
-
-    rr.init("paxini_capsule_test", spawn=False)
-    rerun_ui.log_finger_frame(rr, "ring_tip", coords, normals, m, pts, show_arrows=True)

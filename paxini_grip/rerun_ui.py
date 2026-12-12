@@ -91,133 +91,22 @@ def compute_dome_normals(coords: np.ndarray) -> np.ndarray:
     return np.where(norms > 1e-6, vecs / np.maximum(norms, 1e-6), np.array([0.0, 0.0, 1.0]))
 
 
-_CAPSULE_CACHE: Optional[Tuple[np.ndarray, np.ndarray]] = None
-_CAPSULE_RBF_CACHE: Dict[Tuple[int, float], np.ndarray] = {}
-
-
-def build_paxini_capsule_field(
-    rx: float = 8.0,
-    rz: float = 6.5,
-    body_h: float = 19.0,
-    cap_h: float = 8.0,
-    n_body_rings: int = 18,
-    n_cap_rings: int = 10,
-    n_theta: int = 32,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Generate the iconic Paxini DP-S2716 (27 x 16 x 13 mm) upright 3D fingertip capsule field.
-
-    Returns ``(positions (M, 3) in mm, unit_outward_normals (M, 3))`` in Y-up, +Z-front coordinates:
-      - Hemispherical/ellipsoidal fingertip crown on top (y = +5.5 .. +13.5 mm)
-      - Neat horizontal cylindrical rings along the finger pad (y = -13.5 .. +5.5 mm)
-    """
-    global _CAPSULE_CACHE
-    if _CAPSULE_CACHE is not None and rx == 8.0 and rz == 6.5 and body_h == 19.0 and cap_h == 8.0:
-        return _CAPSULE_CACHE
-
-    pts: List[Tuple[float, float, float]] = []
-    nrms: List[Tuple[float, float, float]] = []
-
-    y_bot = -(body_h + cap_h) * 0.5            # -13.5 mm
-    y_eq = y_bot + body_h                      # +5.5 mm
-
-    # 1. Cylindrical body: neat horizontal rings around full 360 deg
-    ys = np.linspace(y_bot, y_eq, n_body_rings)
-    thetas = np.linspace(0.0, 2.0 * math.pi, n_theta, endpoint=False)
-    for y in ys:
-        for th in thetas:
-            ct, st = math.cos(th), math.sin(th)
-            x, z = rx * ct, rz * st
-            nx, nz = ct / rx, st / rz
-            inv = 1.0 / max(math.hypot(nx, nz), 1e-9)
-            pts.append((x, float(y), z))
-            nrms.append((nx * inv, 0.0, nz * inv))
-
-    # 2. Rounded fingertip crown dome (ellipsoid rings tapering smoothly to apex)
-    phis = np.linspace(0.10 * (math.pi * 0.5), 0.92 * (math.pi * 0.5), n_cap_rings)
-    for phi in phis:
-        cp, sp = math.cos(phi), math.sin(phi)
-        y = y_eq + cap_h * sp
-        k = max(6, int(round(n_theta * cp)))
-        for th in np.linspace(0.0, 2.0 * math.pi, k, endpoint=False):
-            ct, st = math.cos(th), math.sin(th)
-            x, z = rx * cp * ct, rz * cp * st
-            nx = (cp * ct) / rx
-            ny = sp / cap_h
-            nz = (cp * st) / rz
-            inv = 1.0 / max(math.sqrt(nx * nx + ny * ny + nz * nz), 1e-9)
-            pts.append((x, y, z))
-            nrms.append((nx * inv, ny * inv, nz * inv))
-
-    # Apex micro-dot
-    pts.append((0.0, y_eq + cap_h, 0.0))
-    nrms.append((0.0, 1.0, 0.0))
-
-    pos_arr = np.asarray(pts, dtype=np.float32)
-    nrm_arr = np.asarray(nrms, dtype=np.float32)
-    if rx == 8.0 and rz == 6.5 and body_h == 19.0 and cap_h == 8.0:
-        _CAPSULE_CACHE = (pos_arr, nrm_arr)
-    return pos_arr, nrm_arr
-
-
-def _capsule_rbf_weights(hw_coords: np.ndarray, sigma_mm: float = 2.7) -> np.ndarray:
-    """Precompute fast (M_capsule, N_hw) Gaussian RBF matrix mapping real 85-pt taxels onto the DP-S2716 pad."""
-    n_hw = len(hw_coords)
-    cache_key = (n_hw, round(float(hw_coords[:, 0].sum() + hw_coords[:, 1].sum()), 3))
-    cached = _CAPSULE_RBF_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    cap_pos, _ = build_paxini_capsule_field()
-    # Map real hardware pad coordinates cleanly onto the upright front contact pad (x in [-6.8, 6.8], y in [-10.5, 10.5])
-    xs = hw_coords[:, 0].astype(float)
-    ys = hw_coords[:, 1].astype(float)
-    x_span = max(float(xs.max() - xs.min()), 1e-3)
-    y_span = max(float(ys.max() - ys.min()), 1e-3)
-    xn = ((xs - xs.mean()) / (0.5 * x_span)) * 6.8
-    yn = ((ys - ys.mean()) / (0.5 * y_span)) * 10.2
-    # Project onto front curved face of the 27x16x13 mm capsule
-    zn = 6.5 * np.sqrt(np.clip(1.0 - (xn / 8.0) ** 2, 0.05, 1.0))
-    hw_mapped = np.column_stack([xn, yn, zn]).astype(np.float32)
-
-    # Pairwise squared distances (M_capsule, N_hw)
-    diff = cap_pos[:, None, :] - hw_mapped[None, :, :]
-    d2 = np.sum(diff * diff, axis=2)
-    W = np.exp(-d2 / (2.0 * sigma_mm * sigma_mm))
-    # Confine active tactile field to front & side wrap (back wall stays clean dark teal)
-    back_mask = cap_pos[:, 2] < -1.5
-    W[back_mask, :] = 0.0
-    # Normalize rows using max-preserving soft normalization so peaks stay faithful to hardware LSBs
-    row_sum = W.sum(axis=1, keepdims=True)
-    W = np.where(row_sum > 1e-5, W / np.maximum(row_sum, 1.0), 0.0).astype(np.float32)
-    _CAPSULE_RBF_CACHE[cache_key] = W
-    return W
-
-
-def pressure_colors(
-    fz_lsb: np.ndarray,
-    fz_full: float = 25.0,
-    z_coords: Optional[np.ndarray] = None,
-) -> np.ndarray:
-    """Official Paxini 4-stop ramp: Mint-Teal (0) -> Gold (80 kPa) -> Tangerine (160) -> Coral-Red (250)."""
+def pressure_colors(fz_lsb: np.ndarray, fz_full: float = 25.0) -> np.ndarray:
+    """Teal (idle) -> bright cyan -> yellow/amber -> coral-red industrial pressure ramp."""
     n = len(fz_lsb)
     colors = np.empty((n, 3), dtype=np.uint8)
-    idle = fz_lsb <= 0.35
-    if z_coords is not None and len(z_coords) == n:
-        # Volumetric depth shading: bright mint-teal on front pad, subtle deep teal on back wrap
-        front_idle = idle & (z_coords >= 0.0)
-        back_idle = idle & (z_coords < 0.0)
-        colors[front_idle] = (54, 198, 178)
-        colors[back_idle] = (24, 76, 76)
-    else:
-        colors[idle] = (54, 198, 178)
+    idle = fz_lsb <= 0
+    colors[idle] = (46, 128, 132)  # cool industrial teal when resting
 
     active = ~idle
     if np.any(active):
         t = np.clip(fz_lsb[active].astype(float) / max(1.0, fz_full), 0.0, 1.0)
-        # 4-stop gradient: 0.00 teal (56,214,194) -> 0.42 gold (242,192,86) -> 0.76 orange (244,132,66) -> 1.00 coral (236,78,74)
-        r = np.interp(t, [0.0, 0.42, 0.76, 1.0], [56.0, 242.0, 244.0, 236.0])
-        g = np.interp(t, [0.0, 0.42, 0.76, 1.0], [214.0, 192.0, 132.0, 78.0])
-        b = np.interp(t, [0.0, 0.42, 0.76, 1.0], [194.0, 86.0, 66.0, 74.0])
+        # 0.0 -> bright teal (68, 206, 188), 0.5 -> amber (245, 196, 81), 1.0 -> red (242, 78, 72)
+        low = t <= 0.5
+        s = np.where(low, t * 2.0, (t - 0.5) * 2.0)
+        r = np.where(low, 68 + (245 - 68) * s, 245 + (242 - 245) * s)
+        g = np.where(low, 206 + (196 - 206) * s, 196 + (78 - 196) * s)
+        b = np.where(low, 188 + (81 - 188) * s, 81 + (72 - 81) * s)
         colors[active] = np.column_stack([r, g, b]).round().astype(np.uint8)
     return colors
 
@@ -244,16 +133,11 @@ def compute_contact_metrics(
             "area_mm2": 0.0,
             "cop_x": 0.0,
             "cop_y": 0.0,
-            "mx_nmm": 0.0,
-            "my_nmm": 0.0,
-            "mz_nmm": 0.0,
             "active_taxels": 0.0,
         }
 
     arr = np.asarray(pts_xyz_lsb[:n], dtype=float)
     fz_tax_n = np.clip(arr[:, 2], 0.0, None) * FORCE_LSB_N
-    fx_tax_n = arr[:, 0] * FORCE_LSB_N
-    fy_tax_n = arr[:, 1] * FORCE_LSB_N
     active_mask = fz_tax_n > 0.0
     n_active = int(active_mask.sum())
     area_mm2 = n_active * area_per_taxel_mm2
@@ -267,11 +151,6 @@ def compute_contact_metrics(
     else:
         cop_x, cop_y = 0.0, 0.0
 
-    # 3-axis tactile moments Mx, My, Mz (N*mm) via r x F about pad center
-    r_rel = coords[:n] - coords[:n].mean(axis=0)
-    f_vec = np.column_stack([fx_tax_n, fy_tax_n, fz_tax_n])
-    moments = np.cross(r_rel, f_vec).sum(axis=0)
-
     return {
         "resultant_n": float(math.hypot(fx_n, fy_n, fz_n)),
         "fz_n": float(fz_n),
@@ -280,9 +159,6 @@ def compute_contact_metrics(
         "area_mm2": area_mm2,
         "cop_x": cop_x,
         "cop_y": cop_y,
-        "mx_nmm": float(moments[0]),
-        "my_nmm": float(moments[1]),
-        "mz_nmm": float(moments[2]),
         "active_taxels": float(n_active),
     }
 
@@ -301,8 +177,8 @@ def build_blueprint(finger_specs: List[Tuple[str, str]]):
         *[
             rrb.Spatial3DView(
                 origin=f"sensor/{slug}/surface",
-                name=f"S{idx + 1} | PORT {idx + 1} · {name}",
-                background=(11, 12, 16),
+                name=f"S{idx + 1} · {name}",
+                background=(18, 20, 24),
                 line_grid=rrb.LineGrid3D(visible=False),
             )
             for idx, (name, slug) in enumerate(finger_specs)
@@ -360,7 +236,6 @@ def format_contact_markdown(
         row("Contact Area (mm²)", lambda m: f"`{m['area_mm2']:.0f}`"),
         row("Shear Fxy (N)", lambda m: f"`{m['shear_n']:.2f}`"),
         row("CoP x, y (mm)", lambda m: f"`{m['cop_x']:+.1f}, {m['cop_y']:+.1f}`"),
-        row("Mx / My (N·mm)", lambda m: f"`{m.get('mx_nmm', 0.0):+.1f} / {m.get('my_nmm', 0.0):+.1f}`"),
         f"\n**L/R Force Imbalance:** `{imbalance}`",
     ]
     return "\n".join(line for line in lines if line is not None)
@@ -492,7 +367,7 @@ def log_finger_frame(
     *,
     show_arrows: bool = True,
 ) -> None:
-    """Log one finger's DP-S2716 style dense 3D capsule taxel field, hair-thin force/shear arrows & signals."""
+    """Log one finger's 3D curved dome taxels, 3D force arrows, and overlaid right-column signals."""
     rr.log(f"signals/fz/{slug}", rr.Scalars(metrics["fz_n"]))
     rr.log(f"signals/shear/{slug}", rr.Scalars(metrics["shear_n"]))
     rr.log(f"signals/area/{slug}", rr.Scalars(metrics["area_mm2"]))
@@ -500,43 +375,35 @@ def log_finger_frame(
     n = min(len(pts_xyz_lsb), len(coords))
     if n <= 0:
         return
-
-    # Project real 85-pt 3-axis hardware taxels smoothly onto the upright 27x16x13 mm DP-S2716 capsule field
-    arr = np.asarray(pts_xyz_lsb[:n], dtype=np.float32)
-    arr_pos_z = np.column_stack([arr[:, 0], arr[:, 1], np.clip(arr[:, 2], 0.0, None)])
-    cap_pos, cap_nrm = build_paxini_capsule_field()
-    W = _capsule_rbf_weights(coords[:n])
-    cap_xyz = W @ arr_pos_z  # (M_capsule, 3): interpolated fx, fy, fz across the dense fingertip rings
-    cap_fz = np.clip(cap_xyz[:, 2], 0.0, None)
-
-    colors = pressure_colors(cap_fz, fz_full=22.0, z_coords=cap_pos[:, 2])
-    # Crisp fine micro-dots matching the Paxini DP-S2716 obsidian UI (front slightly brighter/larger than back)
-    base_r = np.where(cap_pos[:, 2] >= 0.0, 0.13, 0.09)
-    radii = base_r + np.clip(cap_fz * 0.0045, 0.0, 0.10)
+    arr = np.asarray(pts_xyz_lsb[:n], dtype=float)
+    pos = coords[:n]
+    fz_vals = np.clip(arr[:, 2], 0.0, None)
+    colors = pressure_colors(fz_vals)
+    radii = 0.32 + np.clip(fz_vals * 0.035, 0.0, 0.95)
 
     rr.log(
         f"sensor/{slug}/surface/taxels",
-        rr.Points3D(positions=cap_pos, colors=colors, radii=radii),
+        rr.Points3D(positions=pos, colors=colors, radii=radii),
     )
 
     if show_arrows:
-        pressed = cap_fz >= 0.45
+        pressed = fz_vals > 0
         if np.any(pressed):
-            # Hair-thin radiating 3D outward normal + tangential shear vectors (Paxini DP-S2716 porcupine burst!)
-            mag = np.clip(cap_fz[pressed] * 0.22, 0.55, 4.8)[:, None]
+            # Outward radial force arrows tilted by per-taxel tangential shear (Fx, Fy)
+            mag = np.clip(fz_vals[pressed] * 0.28, 0.6, 7.0)[:, None]
             shear_tilt = np.column_stack([
-                cap_xyz[pressed, 0] * 0.12,
-                cap_xyz[pressed, 1] * 0.12,
-                np.zeros(int(pressed.sum()), dtype=np.float32),
+                arr[pressed, 0] * 0.14,
+                arr[pressed, 1] * 0.14,
+                np.zeros(int(pressed.sum())),
             ])
-            vecs = cap_nrm[pressed] * mag + shear_tilt
+            vecs = normals[:n][pressed] * mag + shear_tilt
             rr.log(
                 f"sensor/{slug}/surface/arrows",
                 rr.Arrows3D(
-                    origins=cap_pos[pressed],
+                    origins=pos[pressed],
                     vectors=vecs,
                     colors=colors[pressed],
-                    radii=0.052,
+                    radii=0.12,
                 ),
             )
         else:
@@ -597,8 +464,12 @@ def _init_rerun_session(
         rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=label, widths=1.8), static=True)
 
         coords = coords_by_name[name]
-        # Stand fingertip capsule upright (+Y up, +Z front facing viewer) like Paxini DP-S2716 UI
-        rr.log(f"sensor/{slug}/surface", rr.ViewCoordinates.RIGHT_HAND_Y_UP, static=True)
+        # Subtle full fingertip shell geometry (keeps dome silhouette visible even when unloaded)
+        rr.log(
+            f"sensor/{slug}/surface/shell",
+            rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
+            static=True,
+        )
         zero_pts = [(0, 0, 0)] * n_pts_by_name[name]
         m = compute_contact_metrics(coords, 0.0, 0.0, 0.0, zero_pts, n_pts_by_name[name])
         metrics_by_name[name] = m

@@ -434,6 +434,7 @@ class VoxelColumn:
     shear_ratio_mu: float = float("nan")
     taxel_cv: float = float("nan")
     last_finger: str = ""
+    tex_rgb: Optional[Tuple[int, int, int]] = None
 
 
 def extract_finger_touch_features(
@@ -650,6 +651,8 @@ class ColumnCarvingBreadMap:
     shape_kind: str = field(default="elongated", init=False)
     shape_from_vision: bool = field(default=False, init=False)
     unexplored_rgb: Tuple[int, int, int] = field(default=(82, 74, 66), init=False)
+    tpa_springiness_pct: float = field(default=float("nan"), init=False)
+    _last_bite: Optional[Tuple[float, float, float, float, float]] = field(default=None, init=False)
     _log_posteriors: Dict[str, float] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
@@ -690,6 +693,8 @@ class ColumnCarvingBreadMap:
         self.shape_kind = "elongated"
         self.shape_from_vision = False
         self.unexplored_rgb = STATE_COLORS["unexplored"]
+        self.tpa_springiness_pct = float("nan")
+        self._last_bite = None
         self._log_posteriors = {name: 0.0 for name in self.profiles}
 
     def set_shape_from_vision(
@@ -701,6 +706,7 @@ class ColumnCarvingBreadMap:
         height_mm: float,
         shape_kind: str = "elongated",
         crust_rgb: Optional[Tuple[int, int, int]] = None,
+        texture_rgb: Optional[np.ndarray] = None,
     ) -> int:
         """Rebuild the 3D column grid to match the real bread's silhouette, size, and crust tone.
 
@@ -760,6 +766,17 @@ class ColumnCarvingBreadMap:
                 int(np.clip(0.55 * b + 0.45 * 52, 28, 135)),
             )
 
+        tex_grid: Optional[np.ndarray] = None
+        if texture_rgb is not None and texture_rgb.ndim == 3 and texture_rgb.shape[2] == 3:
+            try:
+                import cv2
+
+                tex_grid = cv2.resize(texture_rgb, (nx, ny), interpolation=cv2.INTER_AREA)
+            except ImportError:
+                ys = np.linspace(0, texture_rgb.shape[0] - 1, ny).astype(int)
+                xs = np.linspace(0, texture_rgb.shape[1] - 1, nx).astype(int)
+                tex_grid = texture_rgb[np.ix_(ys, xs)]
+
         half_w = w_mm / 2.0
         new_cols: List[VoxelColumn] = []
         for ix in range(nx):
@@ -779,6 +796,11 @@ class ColumnCarvingBreadMap:
                     # Domed bakery arch (baguette, roll, croissant, boule)
                     profile = 0.36 + 0.64 * (d ** 0.45)
                 nom_h = max(6.0, h_mm * profile)
+                col_tex = (
+                    (int(tex_grid[iy, ix, 0]), int(tex_grid[iy, ix, 1]), int(tex_grid[iy, ix, 2]))
+                    if tex_grid is not None
+                    else None
+                )
                 new_cols.append(
                     VoxelColumn(
                         ix=ix,
@@ -787,6 +809,7 @@ class ColumnCarvingBreadMap:
                         y_mm=y,
                         nominal_height_mm=nom_h,
                         carved_height_mm=nom_h,
+                        tex_rgb=col_tex,
                     )
                 )
 
@@ -899,6 +922,21 @@ class ColumnCarvingBreadMap:
             self.touch_history.append(feat)
             self._update_bayesian_posteriors(feat)
 
+        # True Industrial Double-Bite TPA Springiness: if two presses hit the same zone within 8 s,
+        # measure how strongly Bite #2 recovers compared to Bite #1!
+        import time as _t
+
+        now_t = _t.monotonic()
+        primary = max(load_feats, key=lambda x: x.peak_fz_n)
+        if self._last_bite is not None:
+            lx, ly, lt, l_fz, l_area = self._last_bite
+            if (now_t - lt) <= 8.0 and math.hypot(x_center - lx, y_shift - ly) <= max(28.0, self.footprint_radius_mm * 2.2):
+                area_rec = min(1.15, primary.contact_area_mm2 / max(l_area, 10.0))
+                fz_rec = min(1.15, primary.peak_fz_n / max(l_fz, 0.25))
+                sb2 = primary.springback_pct if math.isfinite(primary.springback_pct) else 85.0
+                self.tpa_springiness_pct = float(np.clip(100.0 * (0.45 * min(1.0, area_rec) + 0.25 * min(1.0, fz_rec) + 0.30 * (sb2 / 100.0)), 15.0, 100.0))
+        self._last_bite = (x_center, y_shift, now_t, primary.peak_fz_n, primary.contact_area_mm2)
+
         self.grasp_count += 1
 
         if override_xy_mm is None:
@@ -994,6 +1032,10 @@ class ColumnCarvingBreadMap:
                 "spatial_cv": float("nan"),
                 "mean_crackle": float("nan"),
                 "mean_compliance": float("nan"),
+                "mean_springback_pct": float("nan"),
+                "tpa_springiness_pct": float("nan"),
+                "freshness_score": float("nan"),
+                "est_bake_age": "Waiting for first press",
             }
 
         counts: Dict[str, int] = {}
@@ -1046,6 +1088,38 @@ class ColumnCarvingBreadMap:
         ]
         mean_springback = float(np.mean(sbs)) if sbs else float("nan")
 
+        # Industrial Freshness Score (0..100) fusing AACC 74-09 Firmness/Yield, TPA Bounce-Back,
+        # Crumb Homogeneity, and Crust Fracturability
+        sb_score = float(np.clip(mean_springback, 0.0, 100.0)) if math.isfinite(mean_springback) else 75.0
+        if 18.0 <= mean_comp <= 120.0:
+            yield_score = 100.0
+        elif mean_comp < 18.0:
+            yield_score = float(np.clip(100.0 * (mean_comp / 18.0), 10.0, 100.0))
+        else:
+            yield_score = float(np.clip(100.0 - (mean_comp - 120.0) * 0.7, 30.0, 100.0))
+        tcvs = [f.taxel_cv for f in self.touch_history if math.isfinite(f.taxel_cv)]
+        mean_tcv = float(np.mean(tcvs)) if tcvs else 0.25
+        unif_score = float(np.clip(100.0 * (1.0 - max(0.0, mean_tcv - 0.15) / 1.15), 20.0, 100.0))
+        crisp_bonus = 100.0 if (mean_crackle >= 0.5 or sb_score >= 78.0) else 70.0
+        freshness_score = float(
+            np.clip(0.45 * sb_score + 0.30 * yield_score + 0.15 * unif_score + 0.10 * crisp_bonus, 5.0, 100.0)
+        )
+        if qa_code == "REJECT":
+            freshness_score = min(freshness_score, 42.0)
+        elif qa_code == "ALERT":
+            freshness_score = min(freshness_score, 54.0)
+        elif qa_code == "WARN":
+            freshness_score = min(freshness_score, 68.0)
+
+        if freshness_score >= 82.0:
+            est_bake_age = "~1–6 h (Fresh Baked · Peak Shelf-Life)"
+        elif freshness_score >= 66.0:
+            est_bake_age = "~8–18 h (Day-Fresh · Retail Ready)"
+        elif freshness_score >= 46.0:
+            est_bake_age = "~24–36 h (Aging · Check Batch)"
+        else:
+            est_bake_age = "> 48 h / Bake Defect (Hold Lot)"
+
         return {
             "coverage_pct": coverage_pct,
             "explored_cols": n_exp,
@@ -1069,7 +1143,142 @@ class ColumnCarvingBreadMap:
             "mean_crackle": mean_crackle,
             "mean_compliance": mean_comp,
             "mean_springback_pct": mean_springback,
+            "tpa_springiness_pct": self.tpa_springiness_pct,
+            "freshness_score": freshness_score,
+            "est_bake_age": est_bake_age,
         }
+
+    def next_target_zones_uv(self) -> List[Tuple[str, float, float, bool]]:
+        """Return 3 loaf inspection zones (`LEFT`, `CENTER`, `RIGHT`) in normalized bread-box (u, v) coords."""
+        zones = []
+        thirds = (("LEFT", 0.0, self.length_mm / 3.0), ("CENTER", self.length_mm / 3.0, 2.0 * self.length_mm / 3.0), ("RIGHT", 2.0 * self.length_mm / 3.0, self.length_mm + 1.0))
+        for name, x_lo, x_hi in thirds:
+            z_cols = [c for c in self.columns if x_lo <= c.x_mm < x_hi]
+            if not z_cols:
+                continue
+            u_c = float(np.clip(np.mean([c.x_mm for c in z_cols]) / max(self.length_mm, 1.0), 0.14, 0.86))
+            v_c = float(np.clip(0.5 - np.mean([c.y_mm for c in z_cols]) / max(self.width_mm, 1.0), 0.18, 0.82))
+            explored = any(c.updates > 0 for c in z_cols)
+            zones.append((name, u_c, v_c, explored))
+        return zones
+
+    def to_deformable_mesh(
+        self,
+        *,
+        live_contact: Optional[Tuple[float, float, float]] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Build a solid, smooth, webcam-textured 3D Bread Digital Twin mesh for `rr.Mesh3D`.
+
+        Args:
+            live_contact: Optional ``(cx_mm, cy_mm, live_fz_n)`` during active squeezing.
+                Deforms the 3D bread surface downward in real time with a Gaussian elastic dimple
+                and a glowing thermal pressure wave!
+
+        Returns:
+            ``(vertices (V, 3), triangles (T, 3), vertex_colors (V, 3) uint8)``
+        """
+        if not self.columns:
+            return (
+                np.zeros((0, 3), dtype=np.float32),
+                np.zeros((0, 3), dtype=np.uint32),
+                np.zeros((0, 3), dtype=np.uint8),
+            )
+
+        n = len(self.columns)
+        idx_map: Dict[Tuple[int, int], int] = {}
+        # Vertices 0..n-1 are the sculpted top surface; n..2n-1 are the matching base rim (z=0)
+        verts = np.empty((2 * n, 3), dtype=np.float32)
+        cols_rgb = np.empty((2 * n, 3), dtype=np.uint8)
+
+        base_r, base_g, base_b = self.unexplored_rgb
+        h_ref = max(1.0, self.height_mm)
+        rad = max(self.footprint_radius_mm * 1.45, 10.0)
+        inv_2sig2 = 0.5 / ((rad * 0.55) ** 2)
+
+        for i, c in enumerate(self.columns):
+            idx_map[(c.ix, c.iy)] = i
+            h = float(c.carved_height_mm)
+            heat = 0.0
+
+            # Real-time 91 Hz elastic indentation under active fingertip force!
+            if live_contact is not None:
+                lx, ly, lfz = live_contact
+                if lfz > 0.05:
+                    d2 = (c.x_mm - lx) ** 2 + (c.y_mm - ly) ** 2
+                    if d2 <= (rad * 2.2) ** 2:
+                        g = math.exp(-d2 * inv_2sig2)
+                        squish_frac = min(0.42, 0.14 * lfz) * g
+                        h = max(4.0, h * (1.0 - squish_frac))
+                        heat = float(np.clip(g * min(1.0, lfz / 1.8), 0.0, 1.0))
+
+            verts[i] = (c.x_mm, c.y_mm, h)
+            verts[n + i] = (c.x_mm, c.y_mm, 0.0)
+
+            # Base color: real webcam bread pixel RGB if available, else shaded crust tone
+            if c.tex_rgb is not None:
+                tr, tg, tb = c.tex_rgb
+                shade = 0.85 + 0.15 * min(1.0, h / h_ref)
+                r, g_c, b = tr * shade, tg * shade, tb * shade
+            else:
+                shade = 0.78 + 0.22 * min(1.0, h / h_ref)
+                r, g_c, b = base_r * shade, base_g * shade, base_b * shade
+
+            # Blend tactile QA heatmap cleanly over the real bread texture on inspected zones!
+            if c.state != "unexplored":
+                qr, qg, qb = STATE_COLORS.get(c.state, STATE_COLORS["unexplored"])
+                r = 0.38 * r + 0.62 * qr
+                g_c = 0.38 * g_c + 0.62 * qg
+                b = 0.38 * b + 0.62 * qb
+
+            # Glowing thermal contact wave while actively pressing!
+            if heat > 0.04:
+                r = (1.0 - heat) * r + heat * 255.0
+                g_c = (1.0 - heat) * g_c + heat * (190.0 - 110.0 * heat)
+                b = (1.0 - heat) * b + heat * 35.0
+
+            cols_rgb[i] = (int(np.clip(r, 0, 255)), int(np.clip(g_c, 0, 255)), int(np.clip(b, 0, 255)))
+            # Slightly toasted darker underside skirt
+            cols_rgb[n + i] = (
+                int(np.clip(r * 0.62, 20, 255)),
+                int(np.clip(g_c * 0.58, 18, 255)),
+                int(np.clip(b * 0.52, 14, 255)),
+            )
+
+        tris: List[Tuple[int, int, int]] = []
+        # 1. Smooth top bread surface triangles
+        for (ix, iy), i00 in idx_map.items():
+            i10 = idx_map.get((ix + 1, iy))
+            i01 = idx_map.get((ix, iy + 1))
+            i11 = idx_map.get((ix + 1, iy + 1))
+            if i10 is not None and i01 is not None and i11 is not None:
+                tris.append((i00, i10, i11))
+                tris.append((i00, i11, i01))
+            elif i10 is not None and i01 is not None:
+                tris.append((i00, i10, i01))
+            elif i10 is not None and i11 is not None:
+                tris.append((i00, i10, i11))
+            elif i01 is not None and i11 is not None:
+                tris.append((i00, i11, i01))
+
+        # 2. Solid outer crust wall skirt down to z = 0 along boundary edges
+        for (ix, iy), i0 in idx_map.items():
+            for dx, dy in ((1, 0), (0, 1)):
+                j0 = idx_map.get((ix + dx, iy + dy))
+                if j0 is None:
+                    continue
+                # Check if edge (i0, j0) sits on the outer silhouette boundary
+                if dx == 1:
+                    side_a = (ix, iy - 1) in idx_map and (ix + 1, iy - 1) in idx_map
+                    side_b = (ix, iy + 1) in idx_map and (ix + 1, iy + 1) in idx_map
+                else:
+                    side_a = (ix - 1, iy) in idx_map and (ix - 1, iy + 1) in idx_map
+                    side_b = (ix + 1, iy) in idx_map and (ix + 1, iy + 1) in idx_map
+                if not (side_a and side_b):
+                    tris.append((i0, j0, n + j0))
+                    tris.append((i0, n + j0, n + i0))
+
+        tri_arr = np.asarray(tris, dtype=np.uint32) if tris else np.zeros((0, 3), dtype=np.uint32)
+        return verts, tri_arr, cols_rgb
 
     def to_voxel_boxes(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         n = len(self.columns)
@@ -1094,3 +1303,49 @@ class ColumnCarvingBreadMap:
             else:
                 colors[i] = STATE_COLORS.get(c.state, STATE_COLORS["unexplored"])
         return centers, half_sizes, colors
+
+
+def baker_root_cause_diagnosis(
+    summary: Dict[str, object],
+    *,
+    visual_ok: Optional[bool] = None,
+    browning_index: float = float("nan"),
+) -> str:
+    """Actionable industrial bakery root-cause diagnosis fusing Vision + Paxini TPA metrics."""
+    qa = str(summary.get("qa_code", "WAIT"))
+    sb = float(summary.get("mean_springback_pct", float("nan")))
+    comp = float(summary.get("mean_compliance", float("nan")))
+    crk = float(summary.get("mean_crackle", float("nan")))
+    zone = str(summary.get("defect_zone", "None"))
+    bi_s = f" (BI={browning_index:.0f})" if math.isfinite(browning_index) else ""
+
+    if qa in ("WAIT", "NOT_BREAD"):
+        return "Place bread inside the camera view and press/pinch firmly on the cyan target zones."
+    if qa == "REJECT":
+        if visual_ok:
+            return (
+                f"CAMERA BLIND — Crust looks visually fresh{bi_s}, but Paxini measured hard low-yield shell "
+                f"({comp:.0f} mm²/N, crackle={crk:.0f}) at {zone}. Likely starch retrogradation / moisture loss — "
+                "inspect cooling tunnel RH & packaging seal."
+            )
+        return (
+            f"Hardened stale crust ({comp:.0f} mm²/N) at {zone} — hold lot and verify oven steam / shelf-life timer."
+        )
+    if qa == "ALERT":
+        if visual_ok:
+            return (
+                f"CAMERA BLIND — Golden exterior{bi_s} masks gummy underbaked crumb "
+                f"(Bounce-Back {sb:.0f}% < 48%) at {zone}. Lower oven top heat 10°C and extend dwell 3–4 min."
+            )
+        return f"Plastic collapse / poor spring-back ({sb:.0f}%) at {zone} — extend bake time or check dough hydration."
+    if qa == "WARN":
+        return (
+            f"Internal void / uneven crumb density detected at {zone} — check dough degassing rollers, "
+            "moulder tension, and proofer steam uniformity."
+        )
+    sb_txt = f"{sb:.0f}%" if math.isfinite(sb) else "high"
+    crk_txt = f" + {crk:.1f} crisp crust micro-fractures" if math.isfinite(crk) and crk >= 0.5 else ""
+    return (
+        f"Optimal gluten spring-back ({sb_txt} bounce-back{crk_txt}) — non-destructive AACC/TPA check passed; "
+        "batch cleared for packaging."
+    )

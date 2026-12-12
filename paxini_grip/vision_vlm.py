@@ -88,6 +88,7 @@ class BreadVisionDetection:
     est_size_mm: Optional[Tuple[float, float, float]] = None  # (length_mm, width_mm, height_mm)
     silhouette_mask: Optional[np.ndarray] = None    # 2D uint8 (H, W) binary mask inside bbox_xyxy
     crust_rgb: Optional[Tuple[int, int, int]] = None
+    texture_rgb: Optional[np.ndarray] = None        # 3D uint8 (H, W, 3) RGB texture sampled from real bread
 
 
 _PLACEHOLDER_PREFIXES = ("paste_", "your_", "sk-xxx", "replace_")
@@ -395,6 +396,10 @@ def detect_bread_gemini(
         sil, crust_rgb = extract_bread_silhouette(img_bgr, det.bbox_xyxy, shape_hint=det.shape)
         det.silhouette_mask = sil
         det.crust_rgb = crust_rgb
+        crop = img_bgr[y1:y2, x1:x2]
+        if crop.size > 0:
+            tex_bgr = cv2.resize(crop, (64, 64), interpolation=cv2.INTER_AREA)
+            det.texture_rgb = tex_bgr[:, :, ::-1].copy()
         # Compute CIE L*a*b* browning index strictly on the segmented bread silhouette
         full_mask = np.zeros((h, w), dtype=np.uint8)
         sil_full = cv2.resize(sil, (max(1, x2 - x1), max(1, y2 - y1)), interpolation=cv2.INTER_NEAREST)
@@ -422,6 +427,7 @@ def detect_bread_local_cv(img_bgr: np.ndarray) -> BreadVisionDetection:
     sub = img_bgr[y1 : y2 + 1, x1 : x2 + 1]
     px = sub[sil > 0]
     crust_rgb = (int(np.median(px[:, 2])), int(np.median(px[:, 1])), int(np.median(px[:, 0]))) if len(px) >= 10 else None
+    tex_rgb = cv2.resize(sub, (64, 64), interpolation=cv2.INTER_AREA)[:, :, ::-1].copy() if sub.size > 0 else None
     bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
     est_len = 140.0
     est_w = float(np.clip(est_len * bh / bw, 35.0, 160.0))
@@ -442,6 +448,7 @@ def detect_bread_local_cv(img_bgr: np.ndarray) -> BreadVisionDetection:
         est_size_mm=(est_len, est_w, 46.0),
         silhouette_mask=sil,
         crust_rgb=crust_rgb,
+        texture_rgb=tex_rgb,
     )
 
 

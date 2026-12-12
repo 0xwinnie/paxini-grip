@@ -174,7 +174,7 @@ def check_syntax_and_cli(root: Path = REPO_ROOT) -> List[str]:
         except py_compile.PyCompileError as e:
             errors.append(f"py_compile failed for {p.relative_to(root)}: {e}")
 
-    for subcmd in (["--help"], ["viewer", "--help"], ["map", "--help"], ["calibrate-gate", "--help"]):
+    for subcmd in (["--help"], ["viewer", "--help"], ["map", "--help"], ["replay", "--help"], ["calibrate-gate", "--help"]):
         res = subprocess.run(
             [sys.executable, "-m", "paxini_grip.cli", *subcmd],
             cwd=str(root),

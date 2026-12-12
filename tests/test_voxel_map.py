@@ -242,6 +242,48 @@ def test_press_and_bounceback_functional_test():
     assert s["qa_code"] == "PASS" and s["mean_springback_pct"] == pytest.approx(82.0)
 
 
+def test_deformable_textured_3d_mesh_and_double_bite_tpa():
+    from paxini_grip.voxel_map import baker_root_cause_diagnosis
+
+    vmap = ColumnCarvingBreadMap()
+    yy, xx = np.mgrid[0:32, 0:32]
+    sil = (((xx - 16) ** 2 + (yy - 16) ** 2) <= 13 ** 2).astype(np.uint8) * 255
+    tex = np.full((64, 64, 3), (210, 155, 80), dtype=np.uint8)
+    vmap.set_shape_from_vision(
+        sil, length_mm=120.0, width_mm=65.0, height_mm=45.0,
+        shape_kind="crescent", crust_rgb=(200, 150, 80), texture_rgb=tex,
+    )
+
+    verts_rest, tris, cols_rest = vmap.to_deformable_mesh()
+    assert len(verts_rest) > 100 and len(tris) > 100
+    assert cols_rest.shape == (len(verts_rest), 3)
+
+    # Pressing the center at 2.5 N visibly indents the 3D mesh downward in real time!
+    verts_press, tris_p, _ = vmap.to_deformable_mesh(live_contact=(60.0, 0.0, 2.5))
+    assert len(tris_p) == len(tris)
+    n_top = len(vmap.columns)
+    assert float(verts_press[:n_top, 2].mean()) < float(verts_rest[:n_top, 2].mean()) - 0.3
+
+    # Double-bite TPA on the same zone computes tpa_springiness_pct + Freshness Score
+    bite = FingerTouchFeatures(
+        "Ring-Tip", peak_fz_n=1.8, peak_kpa=85.0, contact_area_mm2=72.0,
+        compliance_mm2_per_n=40.0, crackle_drops=1.0, shear_ratio_mu=0.14,
+        taxel_cv=0.20, hysteresis_pct=12.0, springback_pct=88.0, relax_pct=6.0, contact_duration_s=0.6,
+    )
+    vmap.record_grasp([bite], all_finger_names=("Ring-Tip",), override_xy_mm=(60.0, 0.0), vision_confirmed_bread=True)
+    s2 = vmap.record_grasp([bite], all_finger_names=("Ring-Tip",), override_xy_mm=(62.0, 1.0), vision_confirmed_bread=True)
+    assert s2["freshness_score"] >= 82.0
+    assert s2["tpa_springiness_pct"] >= 80.0
+    diag = baker_root_cause_diagnosis(s2, visual_ok=True, browning_index=78.0)
+    assert "spring-back" in diag.lower()
+
+    zones = vmap.next_target_zones_uv()
+    assert len(zones) == 3
+    # Center zone is now explored; Left & Right targets still guide the operator
+    assert any(z[0] == "CENTER" and z[3] is True for z in zones)
+    assert any(z[0] == "LEFT" and z[3] is False for z in zones)
+
+
 def test_tactile_mapper_rerun_blueprint():
     pytest.importorskip("rerun")
     from paxini_grip import tactile_mapper

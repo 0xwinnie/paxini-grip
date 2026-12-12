@@ -295,6 +295,8 @@ def cmd_map(a):
         sensor_part=a.sensor_part,
         profiles_path=a.profiles,
         save_profile_label=a.save_profile,
+        golden_path=a.golden,
+        save_golden_label=a.save_golden,
         gate_path=a.gate,
         no_gate=a.no_gate,
         camera_index=a.camera,
@@ -302,6 +304,21 @@ def cmd_map(a):
         vlm_interval_s=a.vlm_interval,
         show_arrows=not a.no_arrows,
         spawn=a.spawn,
+    )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_replay(a):
+    from . import tactile_mapper
+
+    rc = tactile_mapper.run_replay(
+        a.jsonl,
+        speed=a.speed,
+        golden_path=a.golden,
+        save_golden_label=a.save_golden,
+        spawn=a.spawn,
+        no_viewer=a.no_viewer,
     )
     if rc:
         sys.exit(rc)
@@ -644,6 +661,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
     p.add_argument("--profiles", type=Path, default=Path("data/bread_profiles.json"))
     p.add_argument("--save-profile", default=None, help="save captured real bread touches under this label")
+    p.add_argument("--golden", type=Path, default=Path("data/golden_reference.json"), help="Golden Fresh Reference JSON path")
+    p.add_argument("--save-golden", default=None, help="save captured real fresh loaf as the Golden Reference envelope")
     p.add_argument("--gate", type=Path, default=Path("data/bread_gate.json"), help="Stage-1 Bread Gate JSON path")
     p.add_argument("--no-gate", action="store_true", help="bypass Stage-1 Bread vs. Not-Bread gate")
     p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="enable live webcam + Gemini VLM bread detection (default camera 0)")
@@ -652,6 +671,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force arrows")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
     p.set_defaults(func=cmd_map)
+
+    p = sub.add_parser("replay", help="replay a REAL recorded GEN4 JSONL session in Rerun (Golden Envelope + 72h Forecast)")
+    p.add_argument("jsonl", type=Path, nargs="?", default=Path("data/sessions/live_map.jsonl"), help="path to recorded live_map.jsonl")
+    p.add_argument("--speed", type=float, default=1.0, help="playback speed multiplier (e.g. 0.25 for slow-mo crust crackle)")
+    p.add_argument("--golden", type=Path, default=Path("data/golden_reference.json"), help="Golden Fresh Reference JSON path")
+    p.add_argument("--save-golden", default=None, help="save this recorded fresh loaf as the Golden Reference envelope")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-viewer", action="store_true", help="log in-memory without spawning/connecting a viewer")
+    p.set_defaults(func=cmd_replay)
 
     p = sub.add_parser("calibrate-gate", help="30-sec real-hardware Stage-1 Bread vs. Not-Bread calibration")
     p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")

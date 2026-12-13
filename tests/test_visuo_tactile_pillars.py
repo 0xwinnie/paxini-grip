@@ -228,15 +228,41 @@ def test_force_guard_and_crust_shear_classification():
     assert fg_bad["status"] == "CRUSH_RISK"
     assert fg_bad["crush_risk"] is True
 
-    assert classify_crust_shear(0.18)["code"] == "DRY_CRISP"
-    assert classify_crust_shear(0.40)["code"] == "NORMAL_CRUST"
-    assert classify_crust_shear(0.68)["code"] == "TACKY_SOGGY"
-    assert classify_crust_shear(0.68)["tacky"] is True
+    assert classify_crust_shear(0.25)["code"] == "DRY_CRISP"
+    assert classify_crust_shear(0.85)["code"] == "NORMAL_CRUST"
+    assert classify_crust_shear(1.55)["code"] == "TACKY_SOGGY"
+    assert classify_crust_shear(1.55)["tacky"] is True
+
+
+def test_rock_hard_stale_bread_with_crackle_is_rejected_not_fresh_crispy():
+    """Real 2-day-old rock-hard bread (10–23 N, 1–3 mm²/N, 2900 kPa, crackle=2) MUST be REJECT."""
+    from paxini_grip.voxel_map import classify_column_state
+
+    rock_hard = FingerTouchFeatures(
+        "Little-Tip", peak_fz_n=13.8, peak_kpa=2977.0, contact_area_mm2=31.0,
+        compliance_mm2_per_n=2.26, crackle_drops=2.0, shear_ratio_mu=0.60,
+        relax_pct=27.0, taxel_cv=0.34, hysteresis_pct=0.0, springback_pct=100.0,
+        contact_duration_s=3.6,
+    )
+    assert classify_column_state(rock_hard) == "stale_hard"
+
+    # Even mixed with 2 lighter brushes on the same loaf, rock-hard stale crust MUST trigger REJECT (not WARN/PASS)
+    vmap = ColumnCarvingBreadMap(length_mm=120.0, width_mm=60.0, height_mm=45.0)
+    light_brush = FingerTouchFeatures(
+        "Little-Tip", peak_fz_n=1.2, peak_kpa=192.0, contact_area_mm2=67.0,
+        compliance_mm2_per_n=55.0, crackle_drops=0.0, shear_ratio_mu=0.6,
+        taxel_cv=0.25, springback_pct=100.0, contact_duration_s=0.14,
+    )
+    vmap.record_grasp([light_brush], all_finger_names=["Ring-Tip", "Little-Tip"], override_xy_mm=(30.0, 0.0), vision_confirmed_bread=True)
+    vmap.record_grasp([light_brush], all_finger_names=["Ring-Tip", "Little-Tip"], override_xy_mm=(60.0, 0.0), vision_confirmed_bread=True)
+    s3 = vmap.record_grasp([rock_hard], all_finger_names=["Ring-Tip", "Little-Tip"], override_xy_mm=(90.0, 0.0), vision_confirmed_bread=True)
+    assert s3["qa_code"] == "REJECT"
+    assert s3["freshness_score"] <= 42.0
 
 
 def test_summary_markdown_and_lossless_peak_taxels_replay(tmp_path: Path):
     vmap = ColumnCarvingBreadMap(length_mm=140.0, width_mm=60.0, height_mm=45.0)
-    ft = FingerTouchFeatures("Ring-Tip", 1.9, 130.0, 100.0, 52.0, 2.0, 0.62, 16.0, 0.22, 18.0, 0.6, 0.2, 1.5, springback_pct=84.0)
+    ft = FingerTouchFeatures("Ring-Tip", 1.9, 130.0, 100.0, 52.0, 2.0, 1.50, 16.0, 0.22, 18.0, 0.6, 0.2, 1.5, springback_pct=84.0)
     for x in (25.0, 70.0, 115.0):
         summary = vmap.record_grasp([ft], all_finger_names=["Ring-Tip", "Little-Tip"], override_xy_mm=(x, 0.0), vision_confirmed_bread=True)
 
@@ -251,7 +277,7 @@ def test_summary_markdown_and_lossless_peak_taxels_replay(tmp_path: Path):
     assert "LOAF CERTIFIED" in md
     assert "SAFE NON-DESTRUCTIVE" in md
     assert "ArUco 3D Tracking" in md
-    assert "Tacky / Soggy" in md
+    assert "Tacky / High-Drag" in md
 
     # Verify lossless 85-taxel + yuan_loading_5 replay works end-to-end with --no-viewer
     jsonl_p = tmp_path / "lossless.jsonl"

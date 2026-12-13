@@ -482,13 +482,16 @@ def evaluate_force_guard(fz_n: float) -> Dict[str, object]:
 
 
 def classify_crust_shear(shear_ratio_mu: float) -> Dict[str, object]:
-    """Classify crust surface dryness/stickiness from Paxini 3-axis tangential shear ratio ``Fxy/Fz``."""
+    """Classify crust surface dryness/stickiness from Paxini 3-axis tangential shear ratio ``Fxy/Fz``.
+
+    Thresholds calibrated to curved Paxini GEN4 dome (normal angled dry presses read μ ≈ 0.4–1.3).
+    """
     if not math.isfinite(shear_ratio_mu):
         return {"code": "UNKNOWN", "label": "—", "tacky": False}
     mu = float(shear_ratio_mu)
-    if mu >= 0.55:
-        return {"code": "TACKY_SOGGY", "label": f"Tacky / Soggy (μ={mu:.2f})", "tacky": True}
-    if mu >= 0.28:
+    if mu >= 1.35:
+        return {"code": "TACKY_SOGGY", "label": f"Tacky / High-Drag (μ={mu:.2f})", "tacky": True}
+    if mu >= 0.45:
         return {"code": "NORMAL_CRUST", "label": f"Normal Crust (μ={mu:.2f})", "tacky": False}
     return {"code": "DRY_CRISP", "label": f"Dry / Crisp (μ={mu:.2f})", "tacky": False}
 
@@ -625,8 +628,12 @@ def classify_column_state(feat: FingerTouchFeatures) -> str:
         or (not math.isnan(sb) and sb < 48.0 and feat.crackle_drops < 1.0)
     ):
         return "underbaked_gummy"
-    # Stale / rock-hard: refuses to conform to the 85-taxel dome (< 10 mm²/N) with zero crust crackle
-    if feat.crackle_drops < 1.0 and feat.compliance_mm2_per_n < 10.0:
+    # Rock-hard / stale crust: refuses to conform to the 85-taxel dome (< 12 mm²/N) or creates
+    # extreme localized point-contact pressure (>= 750 kPa). Check unconditionally BEFORE crackle
+    # so hand tremor on a 10–23 N rock-hard squeeze NEVER gets misclassified as fresh_crispy!
+    if feat.compliance_mm2_per_n < 12.0 or feat.peak_kpa >= 750.0:
+        return "stale_hard"
+    if feat.crackle_drops < 1.0 and feat.compliance_mm2_per_n < 16.0 and feat.peak_fz_n >= 2.2:
         return "stale_hard"
     if feat.crackle_drops >= 1.0:
         return "fresh_crispy"
@@ -1169,21 +1176,26 @@ class ColumnCarvingBreadMap:
         gummy_frac = counts.get("underbaked_gummy", 0) / n_exp
         stale_frac = counts.get("stale_hard", 0) / n_exp
 
-        if void_frac >= 0.22 or (not math.isnan(spatial_cv) and spatial_cv >= 0.58 and self.grasp_count >= 3):
+        if void_frac >= 0.22:
             qa_code = "WARN"
             qa_label = "WARN — Internal Hollow / Uneven Crumb"
-            defect_zone = _zone_text("hollow_void") if void_frac > 0 else "Across loaf (high spatial variance)"
+            defect_zone = _zone_text("hollow_void")
             qa_action = f"Check proofer/mixer — localized softness/void at {defect_zone}"
+        elif stale_frac >= 0.25:
+            qa_code = "REJECT"
+            qa_label = "REJECT — Stale / Hard Crust"
+            defect_zone = _zone_text("stale_hard")
+            qa_action = f"Refused to compress — shelf-life risk at {defect_zone}"
         elif gummy_frac >= 0.30:
             qa_code = "ALERT"
             qa_label = "ALERT — Poor Bounce-Back / Gummy Crumb"
             defect_zone = _zone_text("underbaked_gummy")
             qa_action = f"Crumb stayed squished — check bake time at {defect_zone}"
-        elif stale_frac >= 0.30:
-            qa_code = "REJECT"
-            qa_label = "REJECT — Stale / Hard Crust"
-            defect_zone = _zone_text("stale_hard")
-            qa_action = f"Refused to compress — shelf-life risk at {defect_zone}"
+        elif not math.isnan(spatial_cv) and spatial_cv >= 0.58 and self.grasp_count >= 3:
+            qa_code = "WARN"
+            qa_label = "WARN — Internal Hollow / Uneven Crumb"
+            defect_zone = "Across loaf (high spatial variance)"
+            qa_action = f"Check proofer/mixer — localized softness/void at {defect_zone}"
         else:
             qa_code = "PASS"
             qa_label = "PASS — Fresh Press & Bounce-Back"

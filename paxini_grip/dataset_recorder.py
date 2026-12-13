@@ -221,3 +221,65 @@ def load_dataset_manifest(root_dir: Path) -> Dict[str, object]:
     if not mpath.exists():
         raise FileNotFoundError(f"Dataset manifest not found: {mpath}")
     return json.loads(mpath.read_text(encoding="utf-8"))
+
+
+def load_episode_bundle(root_dir: Path, episode_entry: Dict[str, object]) -> Dict[str, object]:
+    """Load full-rate 91 Hz `.npz` tensors, metadata JSON, and RGB keyframe paths for one episode."""
+    base = Path(root_dir)
+    npz_path = base / str(episode_entry["npz_file"])
+    meta_path = base / str(episode_entry["meta_file"])
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else dict(episode_entry)
+    with np.load(npz_path) as data:
+        arrays = {k: np.array(data[k]) for k in data.files}
+    kf_paths = {
+        tag: (base / str(rel))
+        for tag, rel in dict(meta.get("keyframes", {})).items()
+        if (base / str(rel)).exists()
+    }
+    return {"meta": meta, "arrays": arrays, "keyframe_paths": kf_paths}
+
+
+def summarize_dataset(root_dir: Path) -> Dict[str, object]:
+    """Return class balance, frame counts, mean Hz, ArUco coverage, and disk size of a recorded dataset."""
+    base = Path(root_dir)
+    manifest = load_dataset_manifest(base)
+    episodes = list(manifest.get("episodes", []))
+    by_qa: Dict[str, int] = {}
+    by_state: Dict[str, int] = {}
+    by_obj: Dict[str, int] = {}
+    rates: List[float] = []
+    aruco_eps = 0
+    total_bytes = 0
+    for f in base.rglob("*"):
+        if f.is_file():
+            total_bytes += f.stat().st_size
+
+    for ep in episodes:
+        qa = str(ep.get("qa_code", "UNKNOWN"))
+        st = str(ep.get("local_state", "unknown"))
+        obj = str(ep.get("object_label", "Bread"))
+        by_qa[qa] = by_qa.get(qa, 0) + 1
+        by_state[st] = by_state.get(st, 0) + 1
+        by_obj[obj] = by_obj.get(obj, 0) + 1
+        if ep.get("aruco_tracked"):
+            aruco_eps += 1
+        dur = float(ep.get("duration_s", 0.0) or 0.0)
+        nf = int(ep.get("n_frames", 0) or 0)
+        if dur > 1e-3 and nf >= 2:
+            rates.append((nf - 1) / dur)
+
+    n_eps = len(episodes)
+    return {
+        "root_dir": str(base),
+        "task": str(manifest.get("task", "wearable_bread_qa")),
+        "finger_names": list(manifest.get("finger_names", [])),
+        "n_taxels_per_finger": int(manifest.get("n_taxels_per_finger", 85)),
+        "episode_count": n_eps,
+        "total_frames": int(manifest.get("total_frames", 0)),
+        "mean_sample_rate_hz": round(float(np.mean(rates)), 1) if rates else 0.0,
+        "aruco_tracked_pct": round(100.0 * aruco_eps / max(1, n_eps), 1),
+        "by_qa": by_qa,
+        "by_state": by_state,
+        "by_object": by_obj,
+        "size_mb": round(total_bytes / (1024.0 * 1024.0), 2),
+    }

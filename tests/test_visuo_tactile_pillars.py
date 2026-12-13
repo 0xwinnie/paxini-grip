@@ -391,3 +391,44 @@ def test_wearable_dataset_recorder_npz_keyframes_manifest_and_rerun_badge(tmp_pa
         dataset_stats=rec.stats(),
     )
     assert "ML Dataset Logged" in md and "`1` episodes" in md and "`25` tactile frames" in md
+
+    # Verify summarize_dataset + run_replay_dataset end-to-end (--no-viewer)
+    from paxini_grip.dataset_recorder import summarize_dataset
+    from paxini_grip.tactile_mapper import run_replay_dataset
+
+    s = summarize_dataset(ds_dir)
+    assert s["episode_count"] == 1 and s["total_frames"] == t_len
+    assert s["aruco_tracked_pct"] == 100.0
+    assert s["by_qa"]["PASS"] == 1
+    assert run_replay_dataset(ds_dir, episode_id="ep_0001", speed=0.0, no_viewer=True) == 0
+
+
+def test_auto_tare_drift_guard_and_camera_box_verdict_flip():
+    from paxini_grip.tactile_mapper import camera_box_style
+    from paxini_grip.voxel_map import AutoTareTracker
+
+    # 1. AutoTare neutralizes slow 0.22 N thermal/strap drift when resting quietly, never eats real 1.8 N press
+    tare = AutoTareTracker(["Ring-Tip"], settle_s=1.0, ema_alpha=0.25)
+    t = 0.0
+    for _ in range(30):
+        t += 0.1
+        _, _, fz = tare.apply("Ring-Tip", 0.02, -0.01, 0.22, t, in_contact=False)
+    assert fz < 0.05  # drifted 0.22 N resting baseline tared cleanly back toward 0!
+
+    # Real 1.80 N press during contact stays intact and does not corrupt baseline
+    _, _, fz_press = tare.apply("Ring-Tip", 0.1, 0.0, 1.80, t + 0.1, in_contact=True)
+    assert fz_press > 1.50
+
+    # 2. Camera box flips Emerald Green -> Bright Crimson Red with CAMERA BLIND on stale REJECT
+    det = BreadVisionDetection(
+        has_bread=True, bread_type="Croissant", confidence=0.95,
+        bbox_xyxy=(100, 100, 320, 260), visual_quality="golden flaky crust", visual_ok=True,
+    )
+    c_idle, _, l_idle = camera_box_style(det, qa_code=None)
+    assert c_idle == (46, 204, 113) and "Vision OK" in l_idle
+
+    c_rej, _, l_rej = camera_box_style(det, qa_code="REJECT", freshness_score=42.0)
+    assert c_rej == (239, 68, 68) and "CAMERA BLIND" in l_rej and "42/100" in l_rej
+
+    c_pass, _, l_pass = camera_box_style(det, qa_code="PASS", freshness_score=96.0, loaf_certified=True)
+    assert c_pass == (46, 204, 113) and "CERTIFIED FRESH" in l_pass

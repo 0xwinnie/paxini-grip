@@ -506,6 +506,71 @@ def classify_crust_shear(shear_ratio_mu: float) -> Dict[str, object]:
     return {"code": "DRY_CRISP", "label": f"Dry / Crisp (μ={mu:.2f})", "tacky": False}
 
 
+class AutoTareTracker:
+    """Rolling idle-baseline drift guard for wearable tactile gloves (ReSkin, arXiv:2111.00071).
+
+    Neutralizes slow thermal and Velcro-strap offset drift (0.1–0.5 N over long booth sessions)
+    whenever a fingertip rests quietly below ``idle_band_n`` for at least ``settle_s`` seconds,
+    without ever taring away real bread presses.
+    """
+
+    def __init__(
+        self,
+        finger_names: Sequence[str],
+        *,
+        enabled: bool = True,
+        idle_band_n: float = 0.30,
+        max_offset_n: float = 0.65,
+        settle_s: float = 2.5,
+        ema_alpha: float = 0.04,
+    ):
+        self.enabled = enabled
+        self.idle_band_n = float(idle_band_n)
+        self.max_offset_n = float(max_offset_n)
+        self.settle_s = float(settle_s)
+        self.ema_alpha = float(ema_alpha)
+        self.offsets: Dict[str, Tuple[float, float, float]] = {n: (0.0, 0.0, 0.0) for n in finger_names}
+        self._quiet_since: Dict[str, Optional[float]] = {n: None for n in finger_names}
+        self._prev_raw_fz: Dict[str, float] = {n: 0.0 for n in finger_names}
+
+    def apply(
+        self,
+        finger_name: str,
+        fx: float,
+        fy: float,
+        fz: float,
+        t_s: float,
+        *,
+        in_contact: bool = False,
+    ) -> Tuple[float, float, float]:
+        """Return drift-corrected ``(fx, fy, fz)`` and gently update idle offset when quiet."""
+        if not self.enabled:
+            return (fx, fy, fz)
+        ox, oy, oz = self.offsets.get(finger_name, (0.0, 0.0, 0.0))
+        cfx, cfy, cfz = fx - ox, fy - oy, max(0.0, fz - oz)
+
+        prev_fz = self._prev_raw_fz.get(finger_name, fz)
+        self._prev_raw_fz[finger_name] = fz
+        steady = abs(fz - prev_fz) <= 0.06
+        near_idle = (not in_contact) and (abs(fz - oz) <= self.idle_band_n) and (abs(fz) <= self.max_offset_n)
+
+        if near_idle and steady:
+            q_start = self._quiet_since.get(finger_name)
+            if q_start is None:
+                self._quiet_since[finger_name] = t_s
+            elif (t_s - q_start) >= self.settle_s:
+                a = self.ema_alpha
+                nx = float(np.clip((1.0 - a) * ox + a * fx, -self.max_offset_n, self.max_offset_n))
+                ny = float(np.clip((1.0 - a) * oy + a * fy, -self.max_offset_n, self.max_offset_n))
+                nz = float(np.clip((1.0 - a) * oz + a * fz, -self.max_offset_n, self.max_offset_n))
+                self.offsets[finger_name] = (nx, ny, nz)
+                cfx, cfy, cfz = fx - nx, fy - ny, max(0.0, fz - nz)
+        else:
+            self._quiet_since[finger_name] = None
+
+        return (cfx, cfy, cfz)
+
+
 def extract_finger_touch_features(
     finger_name: str,
     samples: Sequence[Tuple[float, ...]],

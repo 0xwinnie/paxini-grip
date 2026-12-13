@@ -304,6 +304,8 @@ def cmd_map(a):
         vlm_interval_s=a.vlm_interval,
         dataset_dir=(None if a.no_record_dataset else a.record_dataset),
         dataset_task=a.dataset_task,
+        auto_tare=not a.no_auto_tare,
+        audio=a.audio,
         show_arrows=not a.no_arrows,
         spawn=a.spawn,
     )
@@ -319,6 +321,21 @@ def cmd_replay(a):
         speed=a.speed,
         golden_path=a.golden,
         save_golden_label=a.save_golden,
+        spawn=a.spawn,
+        no_viewer=a.no_viewer,
+    )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_replay_dataset(a):
+    from . import tactile_mapper
+
+    rc = tactile_mapper.run_replay_dataset(
+        a.dataset_dir,
+        episode_id=a.episode,
+        summary_only=a.summary_only,
+        speed=a.speed,
         spawn=a.spawn,
         no_viewer=a.no_viewer,
     )
@@ -673,6 +690,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--record-dataset", type=Path, default=Path("data/datasets/wearable_qa"), help="directory to save full-rate 91 Hz ML episodes (.npz + JSON + RGB keyframes)")
     p.add_argument("--no-record-dataset", action="store_true", help="disable automatic full-rate ML episode recording")
     p.add_argument("--dataset-task", default="wearable_bread_qa", help="task label saved into ML dataset manifest")
+    p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove thermal/strap drift auto-tare")
+    p.add_argument("--audio", action="store_true", help="play eyes-free macOS chimes on press / PASS / REJECT / crush risk")
     p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force arrows")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
     p.set_defaults(func=cmd_map)
@@ -685,6 +704,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
     p.add_argument("--no-viewer", action="store_true", help="log in-memory without spawning/connecting a viewer")
     p.set_defaults(func=cmd_replay)
+
+    p = sub.add_parser("replay-dataset", help="inspect & replay TRUE 91 Hz recorded .npz ML episodes + RGB keyframes in Rerun")
+    p.add_argument("dataset_dir", type=Path, nargs="?", default=Path("data/datasets/wearable_qa"), help="path to recorded wearable ML dataset folder")
+    p.add_argument("--episode", default=None, help="replay a single episode ID (e.g. ep_0007)")
+    p.add_argument("--summary-only", action="store_true", help="print dataset stats & class balance without launching Rerun")
+    p.add_argument("--speed", type=float, default=1.0, help="playback speed multiplier")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-viewer", action="store_true", help="log in-memory without spawning/connecting a viewer")
+    p.set_defaults(func=cmd_replay_dataset)
 
     p = sub.add_parser("calibrate-gate", help="30-sec real-hardware Stage-1 Bread vs. Not-Bread calibration")
     p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")

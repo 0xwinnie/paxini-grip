@@ -22,6 +22,8 @@ from datetime import datetime
 import glob
 import json
 import math
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -48,7 +50,13 @@ from .bakery_qa import (
     save_golden_library,
     save_golden_reference,
 )
-from .dataset_recorder import DEFAULT_DATASET_DIR, VisuoTactileDatasetRecorder
+from .dataset_recorder import (
+    DEFAULT_DATASET_DIR,
+    VisuoTactileDatasetRecorder,
+    load_dataset_manifest,
+    load_episode_bundle,
+    summarize_dataset,
+)
 from .rerun_ui import (
     _connect_or_spawn_rerun,
     _import_rerun,
@@ -67,6 +75,7 @@ from .vision_vlm import (
 )
 from .voxel_map import (
     STATE_COLORS,
+    AutoTareTracker,
     ColumnCarvingBreadMap,
     FingerTouchFeatures,
     baker_root_cause_diagnosis,
@@ -957,6 +966,72 @@ def _hud_corner_strips(x1: float, y1: float, x2: float, y2: float) -> List[List[
     return strips
 
 
+class _AudioCuePlayer:
+    """Non-blocking macOS eyes-free audio chimes for wearable QA demo booths (`--audio`)."""
+
+    _SOUNDS: Dict[str, str] = {
+        "press": "/System/Library/Sounds/Tink.aiff",
+        "pass": "/System/Library/Sounds/Glass.aiff",
+        "reject": "/System/Library/Sounds/Basso.aiff",
+        "crush": "/System/Library/Sounds/Sosumi.aiff",
+    }
+
+    def __init__(self, enabled: bool = False, min_gap_s: float = 0.30):
+        self.enabled = bool(enabled) and (shutil.which("afplay") is not None)
+        self.min_gap_s = float(min_gap_s)
+        self._last_t = 0.0
+
+    def play(self, cue: str) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if (now - self._last_t) < self.min_gap_s:
+            return
+        snd = self._SOUNDS.get(cue)
+        if not snd or not Path(snd).exists():
+            return
+        self._last_t = now
+        try:
+            subprocess.Popen(
+                ["afplay", snd],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def camera_box_style(
+    det: BreadVisionDetection,
+    *,
+    qa_code: Optional[str] = None,
+    freshness_score: Optional[float] = None,
+    loaf_certified: bool = False,
+) -> Tuple[Tuple[int, int, int], Tuple[int, int, int, int], str]:
+    """Choose high-contrast AR camera box color & label — flips Green -> Bright Red on CAMERA BLIND!"""
+    fr_s = f" ({freshness_score:.0f}/100)" if (freshness_score is not None and math.isfinite(freshness_score)) else ""
+    if qa_code == "REJECT":
+        col = (239, 68, 68)
+        lbl = f"🚨 CAMERA BLIND · STALE REJECT{fr_s}" if det.visual_ok else f"🔴 STALE REJECT{fr_s}"
+        return col, (col[0], col[1], col[2], 195), lbl
+    if qa_code == "ALERT":
+        col = (245, 158, 11)
+        lbl = f"🚨 CAMERA BLIND · GUMMY ALERT{fr_s}" if det.visual_ok else f"🟠 GUMMY ALERT{fr_s}"
+        return col, (col[0], col[1], col[2], 185), lbl
+    if qa_code == "WARN":
+        col = (168, 85, 247)
+        lbl = f"🟡 HOLLOW / UNEVEN{fr_s}"
+        return col, (col[0], col[1], col[2], 175), lbl
+    if qa_code == "PASS":
+        col = (46, 204, 113)
+        lbl = f"✅ CERTIFIED FRESH{fr_s}" if loaf_certified else f"🟢 FRESH PASS{fr_s}"
+        return col, (col[0], col[1], col[2], 170), lbl
+
+    col = (46, 204, 113) if det.visual_ok else (245, 158, 11)
+    lbl = f"{det.bread_type} {det.confidence * 100:.0f}% · Vision OK" if det.visual_ok else f"{det.bread_type} {det.confidence * 100:.0f}%"
+    return col, (col[0], col[1], col[2], 145), lbl
+
+
 def _log_camera_frame(
     rr,
     frame_bgr: np.ndarray,
@@ -965,8 +1040,11 @@ def _log_camera_frame(
     target_zones: Optional[List[Tuple[str, float, float, bool]]] = None,
     aruco_tips: Optional[Dict[str, Tuple[float, float, float, float, bool]]] = None,
     active_target: Optional[Tuple[str, float, float, float]] = None,
+    qa_code: Optional[str] = None,
+    freshness_score: Optional[float] = None,
+    loaf_certified: bool = False,
 ) -> None:
-    """Log live 30 fps webcam RGB image, AR HUD box, uninspected target reticles, ArUco tips, and pins."""
+    """Log live 30 fps webcam RGB image, AR HUD box (flips red on CAMERA BLIND), targets, ArUco, and pins."""
     rgb = frame_bgr[:, :, ::-1]
     rr.log("vision/camera/frame", rr.Image(rgb))
 
@@ -984,9 +1062,12 @@ def _log_camera_frame(
     if det is not None and det.has_bread and det.bbox_xyxy is not None:
         x1, y1, x2, y2 = det.bbox_xyxy
         bw, bh = float(x2 - x1), float(y2 - y1)
-        col_main = (46, 204, 113) if det.visual_ok else (245, 158, 11)
-        col_frame = (46, 204, 113, 145) if det.visual_ok else (245, 158, 11, 145)
-        label = f"{det.bread_type} {det.confidence * 100:.0f}%"
+        col_main, col_frame, label = camera_box_style(
+            det,
+            qa_code=qa_code,
+            freshness_score=freshness_score,
+            loaf_certified=loaf_certified,
+        )
 
         rr.log(
             "vision/camera/bread_box",
@@ -996,7 +1077,7 @@ def _log_camera_frame(
                 colors=[col_frame],
                 labels=[label],
                 show_labels=True,
-                radii=0.9,
+                radii=1.4 if qa_code in ("REJECT", "ALERT") else 0.9,
             ),
         )
         rr.log(
@@ -1004,7 +1085,7 @@ def _log_camera_frame(
             rr.LineStrips2D(
                 _hud_corner_strips(float(x1), float(y1), float(x2), float(y2)),
                 colors=[col_main],
-                radii=2.6,
+                radii=3.2 if qa_code in ("REJECT", "ALERT") else 2.6,
             ),
         )
         # Guided AR target reticles: bright active PRESS NEXT + remaining uninspected zones (clears once certified!)
@@ -1092,6 +1173,8 @@ def run_mapper(
     vlm_interval_s: float = 2.0,
     dataset_dir: Optional[Path] = DEFAULT_DATASET_DIR,
     dataset_task: str = "wearable_bread_qa",
+    auto_tare: bool = True,
+    audio: bool = False,
     show_arrows: bool = True,
     spawn: bool = False,
     no_viewer: bool = False,
@@ -1132,6 +1215,12 @@ def run_mapper(
         golden_lib = load_golden_library(DEFAULT_GOLDEN_LIBRARY_PATH, legacy_path=golden_path)
         golden_ref = load_golden_reference(golden_path)
         gate = load_bread_gate(gate_path, enabled=not no_gate)
+        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+        audio_cues = _AudioCuePlayer(enabled=audio)
+        if auto_tare:
+            print("Glove Auto-Tare Drift Guard: ACTIVE (rolling idle baseline)")
+        if audio:
+            print(f"Eyes-Free Audio Cues: {'ACTIVE (macOS afplay)' if audio_cues.enabled else 'unavailable on this host'}")
         dataset_rec = (
             VisuoTactileDatasetRecorder(
                 dataset_dir,
@@ -1400,6 +1489,9 @@ def run_mapper(
                             target_zones=(vmap.next_target_zones_uv() if active_tgt is not None else []),
                             aruco_tips=latest_aruco,
                             active_target=active_tgt,
+                            qa_code=str(summary.get("qa_code")) if vmap.grasp_count > 0 else None,
+                            freshness_score=float(summary.get("freshness_score", float("nan"))) if vmap.grasp_count > 0 else None,
+                            loaf_certified=bool(summary.get("loaf_certified", False)),
                         )
                         last_cam_seq = c_seq
                         last_cam_t = now
@@ -1424,7 +1516,10 @@ def run_mapper(
                 for name, slug in finger_specs:
                     w, raw_mod = finger_binding[name]
                     _, forces, dist = snaps[w.board_idx]
-                    fx, fy, fz = forces.get(raw_mod, (0.0, 0.0, 0.0))
+                    raw_fx, raw_fy, raw_fz = forces.get(raw_mod, (0.0, 0.0, 0.0))
+                    fx, fy, fz = tare_tracker.apply(
+                        name, raw_fx, raw_fy, raw_fz, t_now, in_contact=in_contact
+                    )
                     pts = dist.get(raw_mod, [])
                     n_hot = sum(1 for p in pts if p[2] >= threshold_lsb)
 
@@ -1480,7 +1575,10 @@ def run_mapper(
                         for name in all_names:
                             w, raw_mod = finger_binding[name]
                             _, forces, dist = snaps[w.board_idx]
-                            fx, fy, fz = forces.get(raw_mod, (0.0, 0.0, 0.0))
+                            raw_fx, raw_fy, raw_fz = forces.get(raw_mod, (0.0, 0.0, 0.0))
+                            fx, fy, fz = tare_tracker.apply(
+                                name, raw_fx, raw_fy, raw_fz, t_now, in_contact=True
+                            )
                             pts = dist.get(raw_mod, [])
                             m = metrics_by_name[name]
                             tcv, rough = _taxel_texture_stats(pts)
@@ -1561,6 +1659,8 @@ def run_mapper(
                         )
                         _log_hysteresis_loop(rr, episode[lead_name], in_contact=True, golden=golden_ref)
                         l_comp = lead_m["area_mm2"] / max(l_fz, 0.15) if l_fz >= 0.08 else float("nan")
+                        if l_fz > 3.5 and (not math.isfinite(l_comp) or l_comp >= 12.0):
+                            audio_cues.play("crush")
                         rr.log(
                             "slam/summary",
                             rr.TextDocument(
@@ -1778,6 +1878,13 @@ def run_mapper(
                                             f"({ep_meta['n_frames']} frames @ {ep_meta['sample_rate_hz']:.0f} Hz) -> {dataset_rec.root_dir}"
                                         )
                                     sess_log.log(msg, ev_payload)
+                                    qa_now = str(summary.get("qa_code", "PASS"))
+                                    if qa_now in ("REJECT", "ALERT"):
+                                        audio_cues.play("reject")
+                                    elif summary.get("loaf_certified"):
+                                        audio_cues.play("pass")
+                                    else:
+                                        audio_cues.play("press")
                                 else:
                                     msg = (
                                         f"[REJECTED — {summary['gate_category']}] {feat_summary} — {summary['gate_reason']}"
@@ -2173,6 +2280,226 @@ def run_replay(
     return 0
 
 
+def run_replay_dataset(
+    dataset_dir: Path = DEFAULT_DATASET_DIR,
+    *,
+    episode_id: Optional[str] = None,
+    summary_only: bool = False,
+    speed: float = 1.0,
+    spawn: bool = False,
+    no_viewer: bool = False,
+) -> int:
+    """Inspect and replay TRUE 91 Hz recorded `.npz` ML episodes + RGB keyframes in Rerun.
+
+    Plays back the exact raw `(T, F, 85, 3)` 3-axis taxel tensors, resultant Newton wrenches,
+    synchronized ArUco tracks, and `start/peak/release` RGB keyframes recorded by the wearable glove.
+    """
+    stats = summarize_dataset(dataset_dir)
+    print(
+        f"=== Wearable Visuo-Tactile ML Dataset: {stats['root_dir']} ===\n"
+        f"  Task         : {stats['task']} ({len(stats['finger_names'])} fingers × {stats['n_taxels_per_finger']} 3-axis taxels)\n"
+        f"  Episodes     : {stats['episode_count']} episodes | {stats['total_frames']:,} tactile frames "
+        f"(avg {stats['mean_sample_rate_hz']:.1f} Hz) | {stats['size_mb']:.2f} MB\n"
+        f"  ArUco Lock   : {stats['aruco_tracked_pct']:.0f}% of episodes\n"
+        f"  QA Breakdown : {stats['by_qa']} | States: {stats['by_state']} | Objects: {stats['by_object']}"
+    )
+    if summary_only:
+        return 0
+
+    manifest = load_dataset_manifest(dataset_dir)
+    eps = list(manifest.get("episodes", []))
+    if episode_id:
+        eps = [e for e in eps if str(e.get("episode_id")) == episode_id]
+        if not eps:
+            raise FileNotFoundError(f"Episode {episode_id!r} not found in {dataset_dir}")
+    if not eps:
+        raise RuntimeError(f"No episodes recorded yet in {dataset_dir}")
+
+    rr, _ = _import_rerun()
+    finger_names = list(manifest.get("finger_names") or ["Ring-Tip", "Little-Tip"])
+    n_taxels = int(manifest.get("n_taxels_per_finger", 85))
+    finger_specs = [(n, n.lower().replace("-", "_")) for n in finger_names]
+
+    has_any_kf = any(
+        bool(load_episode_bundle(dataset_dir, e)["keyframe_paths"])
+        for e in eps[:1]
+    )
+    _connect_or_spawn_rerun(rr, "paxini_ml_dataset_inspector", spawn=spawn, no_viewer=no_viewer)
+    rr.send_blueprint(
+        build_mapper_blueprint(finger_specs, with_camera=has_any_kf, replay_mode=True),
+        make_active=True,
+        make_default=True,
+    )
+    rr.log("signals/fz/safe_max", rr.SeriesLines(colors=(46, 204, 113), names="Safe Max (2.8 N)", widths=1.0), static=True)
+    rr.log("signals/fz/crush_risk", rr.SeriesLines(colors=(239, 68, 68), names="Crush Limit (3.5 N)", widths=1.2), static=True)
+    finger_palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
+    coords_by_name: Dict[str, np.ndarray] = {}
+    normals_by_name: Dict[str, np.ndarray] = {}
+    for idx, (name, slug) in enumerate(finger_specs):
+        col = finger_palette[idx % len(finger_palette)]
+        rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=2.0), static=True)
+        rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
+        rr.log(f"signals/area/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=1.8), static=True)
+        coords, _ = resolve_surface_coords(n_taxels, None)
+        coords_by_name[name] = coords
+        normals_by_name[name] = compute_dome_normals(coords)
+        rr.log(
+            f"sensor/{slug}/surface/shell",
+            rr.Points3D(positions=coords, colors=[(34, 72, 78)] * len(coords), radii=0.22),
+            static=True,
+        )
+
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None  # type: ignore[assignment]
+
+    vmap = ColumnCarvingBreadMap()
+    t_cursor = 0.0
+    batch_ledger: List[Dict[str, object]] = []
+    # Pace playback cleanly (subsample long 91 Hz episodes to ~30 fps display when streaming live,
+    # or log every single 91 Hz frame when no_viewer / high-speed scrub!)
+    stride = 1 if (no_viewer or speed <= 0) else max(1, int(round(3.0 * min(speed, 2.0))))
+
+    for ep_idx, ep_entry in enumerate(eps):
+        bundle = load_episode_bundle(dataset_dir, ep_entry)
+        meta = bundle["meta"]
+        arrs = bundle["arrays"]
+        kf_paths = bundle["keyframe_paths"]
+
+        ts_arr = arrs["timestamps_s"]
+        tax_arr = arrs["tactile_taxels"]          # (T, F, N_taxels, 3)
+        wr_arr = arrs["resultant_wrench"]         # (T, F, 3)
+        aruco_arr = arrs.get("aruco_uv")
+        t_len = int(len(ts_arr))
+        if t_len == 0:
+            continue
+
+        obj_lbl = str(meta.get("object_label", "Bread"))
+        qa_code = str(meta.get("qa_code", "PASS"))
+        local_st = str(meta.get("local_state", "fresh_soft"))
+        sz = meta.get("object_size_mm") or [120.0, 65.0, 48.0]
+        if ep_idx == 0:
+            yy, xx = np.mgrid[0:32, 0:32]
+            xn = (xx - 15.5) / 14.0
+            yn = (yy - 15.5) / 14.0
+            sil = ((xn * xn + yn * yn) <= 0.95).astype(np.uint8) * 255
+            vmap.set_shape_from_vision(
+                sil, length_mm=float(sz[0]), width_mm=float(sz[1]), height_mm=float(sz[2]),
+                shape_kind=str(meta.get("object_shape", "elongated")), crust_rgb=(198, 152, 86),
+            )
+
+        # Find peak frame index for synchronized peak keyframe logging
+        peak_ti = int(np.argmax(np.max(wr_arr[:, :, 2], axis=1)))
+        kf_frames: Dict[str, np.ndarray] = {}
+        if cv2 is not None:
+            for tag in ("start", "peak", "release"):
+                p = kf_paths.get(tag)
+                if p is not None:
+                    img = cv2.imread(str(p))
+                    if img is not None:
+                        kf_frames[tag] = img
+
+        touch_uv = meta.get("touch_uv")
+        cx_ep = float(touch_uv[0]) * vmap.length_mm if isinstance(touch_uv, list) and len(touch_uv) == 2 else vmap.length_mm * 0.5
+        cy_ep = (0.5 - float(touch_uv[1])) * vmap.width_mm if isinstance(touch_uv, list) and len(touch_uv) == 2 else 0.0
+
+        metrics_by_name: Dict[str, Dict[str, float]] = {}
+        for ti in range(0, t_len, stride):
+            t_s = t_cursor + float(ts_arr[ti])
+            rr.set_time("session_s", duration=t_s)
+
+            if has_any_kf and kf_frames:
+                kf_key = "start" if ti == 0 else ("peak" if ti >= peak_ti and ti < t_len - stride else ("release" if ti >= t_len - stride else None))
+                if kf_key and kf_key in kf_frames:
+                    rr.log("vision/camera/frame", rr.Image(kf_frames[kf_key][:, :, ::-1]))
+
+            live_contacts: List[Tuple[float, float, float]] = []
+            active_now: List[str] = []
+            max_fz_t = 0.0
+            lead_vec = (0.0, 0.0, 0.0)
+            for fi, (name, slug) in enumerate(finger_specs):
+                if fi >= wr_arr.shape[1]:
+                    continue
+                fx, fy, fz = float(wr_arr[ti, fi, 0]), float(wr_arr[ti, fi, 1]), float(wr_arr[ti, fi, 2])
+                pts = [tuple(int(x) for x in row) for row in tax_arr[ti, fi]]
+                m = compute_contact_metrics(coords_by_name[name], fx, fy, fz, pts, n_taxels)
+                metrics_by_name[name] = m
+                log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, pts, show_arrows=True)
+                if fz >= 0.35:
+                    active_now.append(name)
+                    if aruco_arr is not None and fi < aruco_arr.shape[1] and np.isfinite(aruco_arr[ti, fi, 0]):
+                        px_c = float(aruco_arr[ti, fi, 0]) * vmap.length_mm
+                        py_c = (0.5 - float(aruco_arr[ti, fi, 1])) * vmap.width_mm
+                    else:
+                        px_c, py_c = cx_ep, cy_ep
+                    live_contacts.append((px_c, py_c, fz))
+                    if fz > max_fz_t:
+                        max_fz_t = fz
+                        lead_vec = (fx, fy, fz)
+
+            rr.log("signals/fz/safe_max", rr.Scalars(2.8))
+            rr.log("signals/fz/crush_risk", rr.Scalars(3.5))
+            _log_voxel_map(
+                rr, vmap, finger_names, active_now, False,
+                live_contact=(cx_ep, cy_ep, max_fz_t) if max_fz_t > 0.05 else None,
+                live_contacts=live_contacts if live_contacts else None,
+                live_force_vec=lead_vec if max_fz_t > 0.05 else None,
+            )
+            if not no_viewer and speed > 0:
+                time.sleep(min(0.04, 0.011 * stride / max(speed, 0.1)))
+
+        # Stamp the completed episode's real tactile verdict onto the 3D Bread Twin + Batch Ledger
+        ft_ep = FingerTouchFeatures(
+            finger_name=str(meta.get("primary_finger", finger_names[0])),
+            peak_fz_n=float(meta.get("peak_fz_n") or np.max(wr_arr[:, :, 2])),
+            peak_kpa=float(meta.get("peak_kpa") or 120.0),
+            contact_area_mm2=float(meta.get("contact_area_mm2") or 55.0),
+            compliance_mm2_per_n=float(meta.get("compliance_mm2_per_n") or 50.0),
+            crackle_drops=float(meta.get("crackle_drops") or 0.0),
+            shear_ratio_mu=float(meta.get("shear_ratio_mu") or 0.35),
+            springback_pct=float(meta.get("springback_pct") or 85.0),
+            contact_duration_s=float(meta.get("duration_s") or 0.5),
+        )
+        summary = vmap.record_grasp(
+            [ft_ep], all_finger_names=finger_names, override_xy_mm=(cx_ep, cy_ep), vision_confirmed_bread=True
+        )
+        batch_ledger.append({
+            "idx": ep_idx + 1,
+            "bread": f"{meta['episode_id']} · {obj_lbl}",
+            "freshness": f"{float(summary.get('freshness_score', 0.0)):.0f}/100",
+            "bounce": f"{ft_ep.springback_pct:.0f}%",
+            "qa_code": qa_code,
+        })
+        t_cursor += float(ts_arr[-1]) + 0.35
+        rr.set_time("session_s", duration=t_cursor)
+        _log_voxel_map(rr, vmap, finger_names, [], False)
+        det_ep = BreadVisionDetection(
+            has_bread=True, bread_type=obj_lbl, confidence=0.95,
+            bbox_xyxy=None, visual_quality=f"Recorded ML Episode {meta['episode_id']} ({t_len} frames @ {meta.get('sample_rate_hz', 90)} Hz)",
+            visual_ok=True, source="dataset", shape=str(meta.get("object_shape", "elongated")),
+        )
+        rr.log(
+            "slam/summary",
+            rr.TextDocument(
+                format_slam_summary_md(
+                    summary, [], mode="dataset", n_boards=1, n_fingers=len(finger_names),
+                    vision_det=det_ep, live_yuan_5=meta.get("yuan_loading_5"),
+                ),
+                media_type="text/markdown",
+            ),
+        )
+        rr.log(
+            "slam/fingers",
+            rr.TextDocument(
+                format_fingers_md(finger_specs, metrics_by_name, batch_ledger, dataset_stats=stats),
+                media_type="text/markdown",
+            ),
+        )
+        print(f"  Replayed {meta['episode_id']} ({t_len} frames, {obj_lbl}, {local_st} -> {qa_code})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ports", default=None, help="Comma-separated Paxini ports (auto-detects all boards if omitted).")
@@ -2197,6 +2524,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--record-dataset", type=Path, default=DEFAULT_DATASET_DIR, help="Directory to save full-rate 91 Hz ML episodes (.npz + JSON + RGB keyframes).")
     p.add_argument("--no-record-dataset", action="store_true", help="Disable automatic full-rate ML episode recording.")
     p.add_argument("--dataset-task", default="wearable_bread_qa", help="Task label written into recorded ML dataset manifest.")
+    p.add_argument("--no-auto-tare", action="store_true", help="Disable rolling glove thermal/strap drift auto-tare.")
+    p.add_argument("--audio", action="store_true", help="Play non-blocking macOS chimes on press / PASS / REJECT / crush risk.")
     p.add_argument("--no-arrows", action="store_true", help="Hide 3D per-taxel force arrows on fingertip domes.")
     p.add_argument("--spawn", action="store_true", help="Spawn a fresh Rerun window instead of connecting.")
     return p
@@ -2227,6 +2556,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         vlm_interval_s=args.vlm_interval,
         dataset_dir=(None if args.no_record_dataset else args.record_dataset),
         dataset_task=args.dataset_task,
+        auto_tare=not args.no_auto_tare,
+        audio=args.audio,
         show_arrows=not args.no_arrows,
         spawn=args.spawn,
     )

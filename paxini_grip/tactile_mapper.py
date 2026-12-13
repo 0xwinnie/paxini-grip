@@ -48,6 +48,7 @@ from .bakery_qa import (
     save_golden_library,
     save_golden_reference,
 )
+from .dataset_recorder import DEFAULT_DATASET_DIR, VisuoTactileDatasetRecorder
 from .rerun_ui import (
     _connect_or_spawn_rerun,
     _import_rerun,
@@ -450,6 +451,7 @@ def format_fingers_md(
     finger_specs: List[Tuple[str, str]],
     metrics_by_name: Dict[str, Dict[str, float]],
     batch_ledger: Optional[List[Dict[str, object]]] = None,
+    dataset_stats: Optional[Dict[str, object]] = None,
 ) -> str:
     lines: List[str] = []
     if batch_ledger:
@@ -484,6 +486,16 @@ def format_fingers_md(
             lines.append(
                 f"| **F{idx + 1}** {name} | `{fz:.2f}` | `{m['peak_kpa']:.0f}` | `{m['area_mm2']:.0f}` | `{comp:.0f}` | `{mu:.2f}` |"
             )
+
+    if dataset_stats is not None:
+        ep_n = int(dataset_stats.get("episode_count", 0))
+        fr_n = int(dataset_stats.get("total_frames", 0))
+        nf = int(dataset_stats.get("n_fingers", len(finger_specs) or 2))
+        nt = int(dataset_stats.get("n_taxels", 85))
+        lines.extend([
+            "",
+            f"📦 **ML Dataset Logged:** `{ep_n}` episodes · `{fr_n:,}` tactile frames (`91 Hz · {nf}×{nt}×3`) → `{dataset_stats.get('root_dir', '')}`",
+        ])
     return "\n".join(lines)
 
 
@@ -1078,6 +1090,8 @@ def run_mapper(
     camera_index: Optional[int] = None,
     vlm_model: Optional[str] = None,
     vlm_interval_s: float = 2.0,
+    dataset_dir: Optional[Path] = DEFAULT_DATASET_DIR,
+    dataset_task: str = "wearable_bread_qa",
     show_arrows: bool = True,
     spawn: bool = False,
     no_viewer: bool = False,
@@ -1118,6 +1132,21 @@ def run_mapper(
         golden_lib = load_golden_library(DEFAULT_GOLDEN_LIBRARY_PATH, legacy_path=golden_path)
         golden_ref = load_golden_reference(golden_path)
         gate = load_bread_gate(gate_path, enabled=not no_gate)
+        dataset_rec = (
+            VisuoTactileDatasetRecorder(
+                dataset_dir,
+                task=dataset_task,
+                finger_names=all_names,
+                n_taxels=max(n_pts_by_name.values(), default=85),
+            )
+            if dataset_dir is not None
+            else None
+        )
+        if dataset_rec is not None:
+            print(
+                f"Wearable ML Dataset Recorder: ACTIVE -> {dataset_rec.root_dir} "
+                f"(task={dataset_task!r}, existing={dataset_rec.episode_count} episodes)"
+            )
         print(
             f"Golden Library: {len(golden_lib.entries)} custom category ref(s) | "
             f"default={golden_ref.bread_type}"
@@ -1208,7 +1237,13 @@ def run_mapper(
         )
         rr.log(
             "slam/fingers",
-            rr.TextDocument(format_fingers_md(finger_specs, metrics_by_name, batch_ledger), media_type="text/markdown"),
+            rr.TextDocument(
+                format_fingers_md(
+                    finger_specs, metrics_by_name, batch_ledger,
+                    dataset_stats=(dataset_rec.stats() if dataset_rec is not None else None),
+                ),
+                media_type="text/markdown",
+            ),
         )
 
         print(
@@ -1218,6 +1253,15 @@ def run_mapper(
 
         was_active: Dict[str, bool] = {n: False for n in all_names}
         episode: Dict[str, List[Tuple[float, ...]]] = {n: [] for n in all_names}
+        ep_ts: List[float] = []
+        ep_taxels: List[List[List[Tuple[int, int, int]]]] = []
+        ep_wrench: List[List[Tuple[float, float, float]]] = []
+        ep_metrics: List[List[Tuple[float, float, float]]] = []
+        ep_aruco_seq: List[List[Tuple[float, float]]] = []
+        ep_kf_start: Optional[np.ndarray] = None
+        ep_kf_peak: Optional[np.ndarray] = None
+        ep_kf_peak_fz: float = 0.0
+        latest_cam_bgr: Optional[np.ndarray] = None
         in_contact = False
         contact_start_t = 0.0
         release_start_t: Optional[float] = None
@@ -1275,7 +1319,13 @@ def run_mapper(
                                 _log_shelf_life_forecast(rr, None)
                                 rr.log(
                                     "slam/fingers",
-                                    rr.TextDocument(format_fingers_md(finger_specs, metrics_by_name, batch_ledger), media_type="text/markdown"),
+                                    rr.TextDocument(
+                                        format_fingers_md(
+                                            finger_specs, metrics_by_name, batch_ledger,
+                                            dataset_stats=(dataset_rec.stats() if dataset_rec is not None else None),
+                                        ),
+                                        media_type="text/markdown",
+                                    ),
                                 )
                         else:
                             no_bread_since = None
@@ -1342,6 +1392,7 @@ def run_mapper(
                                         "bbox": c_det.bbox_xyxy, "voxels": n_cols, "bi": c_det.browning_index,
                                     })
                     if c_bgr is not None and c_seq != last_cam_seq:
+                        latest_cam_bgr = c_bgr
                         rr.set_time("session_s", duration=t_now)
                         active_tgt = vmap.next_uncertain_target_uv()
                         _log_camera_frame(
@@ -1408,11 +1459,24 @@ def run_mapper(
                         episode_aruco_uv = {}
                         episode_peak_fz = {n: 0.0 for n in all_names}
                         episode_peak_taxels = {}
+                        ep_ts = []
+                        ep_taxels = []
+                        ep_wrench = []
+                        ep_metrics = []
+                        ep_aruco_seq = []
+                        ep_kf_start = latest_cam_bgr.copy() if latest_cam_bgr is not None else None
+                        ep_kf_peak = ep_kf_start
+                        ep_kf_peak_fz = 0.0
                         in_contact = True
                         contact_start_t = t_now
                         last_glide_t = now
 
                     if (t_now - contact_start_t) <= 4.5:
+                        row_tax: List[List[Tuple[int, int, int]]] = []
+                        row_wr: List[Tuple[float, float, float]] = []
+                        row_met: List[Tuple[float, float, float]] = []
+                        row_ar: List[Tuple[float, float]] = []
+                        tick_max_fz = 0.0
                         for name in all_names:
                             w, raw_mod = finger_binding[name]
                             _, forces, dist = snaps[w.board_idx]
@@ -1425,6 +1489,25 @@ def run_mapper(
                             if fz > episode_peak_fz.get(name, 0.0) and pts:
                                 episode_peak_fz[name] = float(fz)
                                 episode_peak_taxels[name] = [(int(p[0]), int(p[1]), int(p[2])) for p in pts]
+                            if dataset_rec is not None:
+                                row_tax.append([(int(p[0]), int(p[1]), int(p[2])) for p in pts])
+                                row_wr.append((float(fx), float(fy), float(fz)))
+                                row_met.append((float(m["area_mm2"]), float(m["peak_kpa"]), float(m["shear_n"])))
+                                if name in latest_aruco:
+                                    row_ar.append((float(latest_aruco[name][2]), float(latest_aruco[name][3])))
+                                else:
+                                    row_ar.append((float("nan"), float("nan")))
+                                if fz > tick_max_fz:
+                                    tick_max_fz = float(fz)
+                        if dataset_rec is not None:
+                            ep_ts.append(t_now)
+                            ep_taxels.append(row_tax)
+                            ep_wrench.append(row_wr)
+                            ep_metrics.append(row_met)
+                            ep_aruco_seq.append(row_ar)
+                            if tick_max_fz > ep_kf_peak_fz and latest_cam_bgr is not None:
+                                ep_kf_peak_fz = tick_max_fz
+                                ep_kf_peak = latest_cam_bgr.copy()
 
                     if mode == "glide" and (now - last_glide_t) >= 0.25:
                         dt_g = now - last_glide_t
@@ -1495,7 +1578,13 @@ def run_mapper(
                         )
                         rr.log(
                             "slam/fingers",
-                            rr.TextDocument(format_fingers_md(finger_specs, metrics_by_name, batch_ledger), media_type="text/markdown"),
+                            rr.TextDocument(
+                                format_fingers_md(
+                                    finger_specs, metrics_by_name, batch_ledger,
+                                    dataset_stats=(dataset_rec.stats() if dataset_rec is not None else None),
+                                ),
+                                media_type="text/markdown",
+                            ),
                         )
                         last_ui_t = t_now
 
@@ -1654,6 +1743,40 @@ def run_mapper(
                                     # Pillar 4: lossless 85-taxel snapshot at peak Fz for exact future replay!
                                     if best_ft.finger_name in episode_peak_taxels:
                                         ev_payload["peak_taxels"] = episode_peak_taxels[best_ft.finger_name]
+                                    # Wearable ML Dataset Export: full-rate 91 Hz (T, F, 85, 3) + wrench + ArUco + RGB keyframes!
+                                    if dataset_rec is not None and ep_ts:
+                                        ep_meta = dataset_rec.save_episode(
+                                            timestamps_s=ep_ts,
+                                            taxels_seq=ep_taxels,
+                                            wrench_seq=ep_wrench,
+                                            metrics_seq=ep_metrics,
+                                            aruco_uv_seq=ep_aruco_seq,
+                                            keyframes_bgr={
+                                                "start": ep_kf_start,
+                                                "peak": ep_kf_peak,
+                                                "release": (latest_cam_bgr.copy() if latest_cam_bgr is not None else None),
+                                            },
+                                            metadata={
+                                                "object_label": last_bread_name,
+                                                "object_shape": (latest_det.shape if latest_det is not None else vmap.shape_kind),
+                                                "object_size_mm": (list(latest_det.est_size_mm) if (latest_det and latest_det.est_size_mm) else [vmap.length_mm, vmap.width_mm, vmap.height_mm]),
+                                                "browning_index": (latest_det.browning_index if latest_det is not None else float("nan")),
+                                                "qa_code": summary["qa_code"],
+                                                "qa_label": summary["qa_label"],
+                                                "local_state": col_state,
+                                                "freshness_score": summary.get("freshness_score"),
+                                                "primary_finger": best_ft.finger_name,
+                                                "aruco_tracked": bool(finger_xy_mm),
+                                                "touch_uv": list(touch_uv_norm) if touch_uv_norm is not None else None,
+                                                "yuan_loading_5": yuan_5,
+                                                **best_ft.to_dict(),
+                                            },
+                                        )
+                                        ev_payload["dataset_episode_id"] = ep_meta["episode_id"]
+                                        print(
+                                            f"  [DATASET] Saved {ep_meta['episode_id']} "
+                                            f"({ep_meta['n_frames']} frames @ {ep_meta['sample_rate_hz']:.0f} Hz) -> {dataset_rec.root_dir}"
+                                        )
                                     sess_log.log(msg, ev_payload)
                                 else:
                                     msg = (
@@ -1685,7 +1808,13 @@ def run_mapper(
                     )
                     rr.log(
                         "slam/fingers",
-                        rr.TextDocument(format_fingers_md(finger_specs, metrics_by_name, batch_ledger), media_type="text/markdown"),
+                        rr.TextDocument(
+                            format_fingers_md(
+                                finger_specs, metrics_by_name, batch_ledger,
+                                dataset_stats=(dataset_rec.stats() if dataset_rec is not None else None),
+                            ),
+                            media_type="text/markdown",
+                        ),
                     )
                     last_ui_t = t_now
         except KeyboardInterrupt:
@@ -2065,6 +2194,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="Enable live webcam + Gemini VLM bread detection (default index 0).")
     p.add_argument("--vlm-model", default=None, help="Gemini model name (default: gemini-flash-lite-latest from .env).")
     p.add_argument("--vlm-interval", type=float, default=2.0, help="Seconds between Gemini anchor refreshes (default: 2.0).")
+    p.add_argument("--record-dataset", type=Path, default=DEFAULT_DATASET_DIR, help="Directory to save full-rate 91 Hz ML episodes (.npz + JSON + RGB keyframes).")
+    p.add_argument("--no-record-dataset", action="store_true", help="Disable automatic full-rate ML episode recording.")
+    p.add_argument("--dataset-task", default="wearable_bread_qa", help="Task label written into recorded ML dataset manifest.")
     p.add_argument("--no-arrows", action="store_true", help="Hide 3D per-taxel force arrows on fingertip domes.")
     p.add_argument("--spawn", action="store_true", help="Spawn a fresh Rerun window instead of connecting.")
     return p
@@ -2093,6 +2225,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         camera_index=args.camera,
         vlm_model=args.vlm_model,
         vlm_interval_s=args.vlm_interval,
+        dataset_dir=(None if args.no_record_dataset else args.record_dataset),
+        dataset_task=args.dataset_task,
         show_arrows=not args.no_arrows,
         spawn=args.spawn,
     )

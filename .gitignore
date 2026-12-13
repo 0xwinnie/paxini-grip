@@ -26,6 +26,7 @@ firmware/.vscode/
 
 # Generated press-rig data / models (regenerate with `paxini-grip demo` or `mock-dataset` + `train`)
 data/sessions/
+data/datasets/
 data/demo/
 models/*.joblib
 *.parquet

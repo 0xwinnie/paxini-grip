@@ -328,3 +328,66 @@ def test_summary_markdown_and_lossless_peak_taxels_replay(tmp_path: Path):
     assert rc == 0
     assert g_out.exists()
     assert (tmp_path / "golden_library.json").exists()
+
+
+def test_wearable_dataset_recorder_npz_keyframes_manifest_and_rerun_badge(tmp_path: Path):
+    from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder, load_dataset_manifest
+    from paxini_grip.tactile_mapper import format_fingers_md
+
+    ds_dir = tmp_path / "wearable_ds"
+    rec = VisuoTactileDatasetRecorder(
+        ds_dir, task="artisan_croissant_qa", finger_names=("Ring-Tip", "Little-Tip"), n_taxels=85
+    )
+
+    t_len = 25
+    ts = np.linspace(10.0, 10.28, t_len).tolist()
+    one_85 = [(1, -1, 14) if i < 18 else (0, 0, 0) for i in range(85)]
+    zero_85 = [(0, 0, 0) for _ in range(85)]
+    taxels_seq = [[one_85, zero_85] for _ in range(t_len)]
+    wrench_seq = [[(0.2, -0.1, 1.8), (0.0, 0.0, 0.0)] for _ in range(t_len)]
+    metrics_seq = [[(72.0, 145.0, 0.22), (0.0, 0.0, 0.0)] for _ in range(t_len)]
+    aruco_seq = [[(0.42, 0.51), (0.58, 0.49)] for _ in range(t_len)]
+    rgb_dummy = np.full((64, 96, 3), (80, 140, 210), dtype=np.uint8)
+
+    meta = rec.save_episode(
+        timestamps_s=ts,
+        taxels_seq=taxels_seq,
+        wrench_seq=wrench_seq,
+        metrics_seq=metrics_seq,
+        aruco_uv_seq=aruco_seq,
+        keyframes_bgr={"start": rgb_dummy, "peak": rgb_dummy, "release": rgb_dummy},
+        metadata={
+            "object_label": "Croissant",
+            "qa_code": "PASS",
+            "local_state": "fresh_soft",
+            "aruco_tracked": True,
+            "relax_pct": float("nan"),
+        },
+    )
+    assert meta["episode_id"] == "ep_0001"
+    assert meta["n_frames"] == t_len
+    assert meta["relax_pct"] is None
+    assert set(meta["keyframes"].keys()) == {"start", "peak", "release"}
+
+    # Verify exact ML tensor shapes inside compressed .npz
+    npz = np.load(ds_dir / meta["npz_file"])
+    assert npz["tactile_taxels"].shape == (t_len, 2, 85, 3)
+    assert npz["tactile_taxels"].dtype == np.int16
+    assert npz["resultant_wrench"].shape == (t_len, 2, 3)
+    assert npz["contact_metrics"].shape == (t_len, 2, 3)
+    assert npz["aruco_uv"].shape == (t_len, 2, 2)
+    assert npz["timestamps_s"][0] == 0.0
+
+    # Re-opening the same directory continues episode numbering cleanly from manifest
+    rec2 = VisuoTactileDatasetRecorder(ds_dir, task="artisan_croissant_qa")
+    assert rec2.episode_count == 1 and rec2.total_frames == t_len
+    manifest = load_dataset_manifest(ds_dir)
+    assert manifest["episode_count"] == 1 and manifest["total_frames"] == t_len
+
+    # Verify Rerun Batch & Fingers panel displays live ML Dataset Logged counter
+    md = format_fingers_md(
+        [("Ring-Tip", "ring_tip")],
+        {"Ring-Tip": {"fz_n": 1.8, "peak_kpa": 145.0, "area_mm2": 72.0, "shear_n": 0.22}},
+        dataset_stats=rec.stats(),
+    )
+    assert "ML Dataset Logged" in md and "`1` episodes" in md and "`25` tactile frames" in md

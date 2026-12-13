@@ -302,6 +302,8 @@ def cmd_map(a):
         camera_index=a.camera,
         vlm_model=a.vlm_model,
         vlm_interval_s=a.vlm_interval,
+        dataset_dir=(None if a.no_record_dataset else a.record_dataset),
+        dataset_task=a.dataset_task,
         show_arrows=not a.no_arrows,
         spawn=a.spawn,
     )
@@ -668,6 +670,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="enable live webcam + Gemini VLM bread detection (default camera 0)")
     p.add_argument("--vlm-model", default=None, help="Gemini model name (default: gemini-flash-lite-latest)")
     p.add_argument("--vlm-interval", type=float, default=2.0, help="seconds between Gemini anchor refreshes (30fps tracker runs continuously)")
+    p.add_argument("--record-dataset", type=Path, default=Path("data/datasets/wearable_qa"), help="directory to save full-rate 91 Hz ML episodes (.npz + JSON + RGB keyframes)")
+    p.add_argument("--no-record-dataset", action="store_true", help="disable automatic full-rate ML episode recording")
+    p.add_argument("--dataset-task", default="wearable_bread_qa", help="task label saved into ML dataset manifest")
     p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force arrows")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
     p.set_defaults(func=cmd_map)

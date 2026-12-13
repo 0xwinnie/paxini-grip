@@ -308,6 +308,7 @@ def format_slam_summary_md(
     forecast: Optional[StalingForecast] = None,
     live_yuan_5: Optional[Sequence[float]] = None,
     live_peak_fz: float = 0.0,
+    live_compliance: Optional[float] = None,
     aruco_active: Optional[Sequence[str]] = None,
 ) -> str:
     """Markdown card showing Vision Sees vs. Paxini Feels, Force Guard, Golden Delta & QA verdict."""
@@ -411,7 +412,7 @@ def format_slam_summary_md(
     if golden_line:
         lines.append(f"**vs. Fresh Baseline:** {golden_line}")
     if active_fingers and live_peak_fz > 0.05:
-        fg = evaluate_force_guard(live_peak_fz)
+        fg = evaluate_force_guard(live_peak_fz, compliance_mm2_per_n=live_compliance)
         lines.append(f"**Force Guard:** {fg['label']}")
     lines.extend([
         "",
@@ -1278,9 +1279,12 @@ def run_mapper(
                                 )
                         else:
                             no_bread_since = None
-                            last_bread_name = c_det.bread_type
+                            # Lock loaf name once first real press lands so pulling bread out of frame
+                            # never overwrites the Batch Ledger row with a partial-view flicker!
+                            if vmap.grasp_count == 0:
+                                last_bread_name = c_det.bread_type
                             # Pillar 1: auto-match category-locked Golden Fresh baseline to Gemini bread type!
-                            golden_ref = golden_lib.match(c_det.bread_type)
+                            golden_ref = golden_lib.match(last_bread_name)
                             # Morph textured 3D Digital Twin to this bread's real silhouette & size (with zero-jitter deadband)
                             if (
                                 (not in_contact)
@@ -1473,6 +1477,7 @@ def run_mapper(
                             tracked_finger_xy_mm=tracked_xy if tracked_xy else None,
                         )
                         _log_hysteresis_loop(rr, episode[lead_name], in_contact=True, golden=golden_ref)
+                        l_comp = lead_m["area_mm2"] / max(l_fz, 0.15) if l_fz >= 0.08 else float("nan")
                         rr.log(
                             "slam/summary",
                             rr.TextDocument(
@@ -1482,6 +1487,7 @@ def run_mapper(
                                     vision_det=latest_det, golden=golden_ref, forecast=latest_forecast,
                                     live_yuan_5=latest_yuan_5,
                                     live_peak_fz=l_fz,
+                                    live_compliance=l_comp,
                                     aruco_active=list(latest_aruco.keys()),
                                 ),
                                 media_type="text/markdown",

@@ -736,7 +736,7 @@ _ARUCO_DETECTOR_CACHE = None
 
 
 def _get_aruco_detector():
-    """Return a cached OpenCV DICT_4X4_50 detector (compatible with OpenCV 4.7+ and 5.x)."""
+    """Return a cached OpenCV DICT_4X4_50 detector tuned for 12 mm fingertip stickers."""
     global _ARUCO_DETECTOR_CACHE
     if cv2 is None or not hasattr(cv2, "aruco"):
         return None
@@ -744,11 +744,18 @@ def _get_aruco_detector():
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         if hasattr(cv2.aruco, "ArucoDetector"):
             params = cv2.aruco.DetectorParameters()
-            params.minMarkerPerimeterRate = 0.015
+            params.minMarkerPerimeterRate = 0.008
+            params.adaptiveThreshWinSizeMin = 3
+            params.adaptiveThreshWinSizeMax = 35
+            params.adaptiveThreshWinSizeStep = 4
+            params.polygonalApproxAccuracyRate = 0.05
+            params.minCornerDistanceRate = 0.02
+            params.minDistanceToBorder = 1
             params.cornerRefinementMethod = getattr(cv2.aruco, "CORNER_REFINE_SUBPIX", 1)
             _ARUCO_DETECTOR_CACHE = ("new", cv2.aruco.ArucoDetector(dictionary, params))
         else:
             params = cv2.aruco.DetectorParameters_create()
+            params.minMarkerPerimeterRate = 0.008
             _ARUCO_DETECTOR_CACHE = ("old", dictionary, params)
     return _ARUCO_DETECTOR_CACHE
 
@@ -826,8 +833,9 @@ class WebcamVisionWorker:
         api_key: Optional[str] = None,
         model: str = DEFAULT_GEMINI_MODEL,
         vlm_interval_s: float = 2.0,
-        width: int = 640,
-        height: int = 480,
+        width: int = 1280,
+        height: int = 720,
+        aruco_hold_s: float = 0.45,
     ):
         self.camera_index = camera_index
         self.api_key = api_key if api_key is not None else load_gemini_api_key()
@@ -835,6 +843,7 @@ class WebcamVisionWorker:
         self.vlm_interval_s = vlm_interval_s
         self.width = width
         self.height = height
+        self.aruco_hold_s = aruco_hold_s
 
         self._cap = None
         self._lock = threading.Lock()
@@ -845,6 +854,10 @@ class WebcamVisionWorker:
         self._anchor_det: Optional[BreadVisionDetection] = None
         self._live_det: Optional[BreadVisionDetection] = None
         self._aruco_tips: Dict[str, Tuple[float, float, float, float, bool]] = {}
+        self._aruco_tips_ts: Dict[str, float] = {}
+        self._stable_bread_type: Optional[str] = None
+        self._pending_bread_type: Optional[str] = None
+        self._vlm_backoff_until: float = 0.0
         self._frame_seq = 0
         self._touch_active = False
         self._vlm_busy = False
@@ -889,17 +902,49 @@ class WebcamVisionWorker:
     def set_touch_active(self, active: bool) -> None:
         self._touch_active = active
 
+    def _stabilize_label(self, raw_label: str) -> str:
+        """2-frame confirmation filter preventing single-frame Gemini label flicker (e.g. Croissant <-> Soft Roll)."""
+        lbl = raw_label.strip() or "Bread"
+        if self._stable_bread_type is None:
+            self._stable_bread_type = lbl
+            self._pending_bread_type = None
+            return lbl
+        if lbl.lower() == self._stable_bread_type.lower():
+            self._pending_bread_type = None
+            return self._stable_bread_type
+        if self._pending_bread_type is not None and lbl.lower() == self._pending_bread_type.lower():
+            self._stable_bread_type = lbl
+            self._pending_bread_type = None
+            return lbl
+        self._pending_bread_type = lbl
+        return self._stable_bread_type
+
     def _run_vlm_async(self, anchor_seq: int, anchor_bgr: np.ndarray) -> None:
+        vlm_err: Optional[str] = None
+        det: Optional[BreadVisionDetection] = None
         try:
             if self.api_key:
                 det = detect_bread_gemini(anchor_bgr, self.api_key, model=self.model)
             else:
                 det = detect_bread_local_cv(anchor_bgr)
         except Exception as e:
-            det = detect_bread_local_cv(anchor_bgr)
-            det.error = str(e)
+            vlm_err = str(e)
+            if not self.api_key:
+                det = detect_bread_local_cv(anchor_bgr)
+                det.error = vlm_err
 
         try:
+            # Rate-limit / transient Gemini error guard: NEVER clobber a locked tracker with Local CV
+            # hallucinating background walls/faces as "Bread (Local CV)"!
+            if det is None:
+                with self._lock:
+                    backoff = 10.0 if (vlm_err and ("429" in vlm_err or "quota" in vlm_err.lower() or "rate" in vlm_err.lower())) else 4.0
+                    self._vlm_backoff_until = time.monotonic() + backoff
+                    self._need_reanchor = False
+                    if self._live_det is not None:
+                        self._live_det = replace(self._live_det, error=f"Gemini busy (retrying in {backoff:.0f}s): {vlm_err}")
+                return
+
             # Propagate the Gemini bbox forward from `anchor_seq` -> latest live frame!
             if det.has_bread and det.bbox_xyxy is not None:
                 catchup_tracker = FastBreadTracker(work_width=320)
@@ -922,6 +967,9 @@ class WebcamVisionWorker:
                             live_score = upd_score
 
                 with self._lock:
+                    stable_lbl = self._stabilize_label(det.bread_type)
+                    if stable_lbl != det.bread_type:
+                        det = replace(det, bread_type=stable_lbl)
                     self._anchor_det = det
                     if ok and catchup_tracker.active:
                         self._tracker = catchup_tracker
@@ -955,6 +1003,8 @@ class WebcamVisionWorker:
                         self._live_det = det
                         self._tracker.reset()
                         self._ref_roi_bgr = None
+                        self._stable_bread_type = None
+                        self._pending_bread_type = None
                         self._need_reanchor = False
         finally:
             self._vlm_busy = False
@@ -1007,10 +1057,19 @@ class WebcamVisionWorker:
                         )
                         self._need_reanchor = True
 
-                should_trigger = (not self._vlm_busy) and (
+                # Smart rate-limit-proof VLM pacing: once 30 fps tracker has solid lock, refresh Gemini
+                # every >=6 s (3x fewer API calls -> zero HTTP 429 during long demo sessions!).
+                tracker_locked = (
+                    self._tracker.active
+                    and self._live_det is not None
+                    and self._live_det.has_bread
+                    and self._live_det.track_score >= 0.50
+                )
+                steady_interval = max(self.vlm_interval_s * 3.0, 6.0) if tracker_locked else max(self.vlm_interval_s, 2.2)
+                should_trigger = (not self._vlm_busy) and (now >= self._vlm_backoff_until) and (
                     self._live_det is None
-                    or (self._need_reanchor and (now - self._last_vlm_t) >= 0.7)
-                    or ((not self._touch_active) and (now - self._last_vlm_t) >= self.vlm_interval_s)
+                    or (self._need_reanchor and (now - self._last_vlm_t) >= 0.9)
+                    or ((not self._touch_active) and (now - self._last_vlm_t) >= steady_interval)
                 )
                 live_bbox_for_aruco = (
                     self._live_det.bbox_xyxy
@@ -1018,10 +1077,16 @@ class WebcamVisionWorker:
                     else None
                 )
 
-            # Fast (<1.5 ms) 30 fps ArUco fingertip pose detection outside lock
+            # Fast (<2 ms) 30 fps ArUco fingertip pose detection + 0.45 s sticky hold against press blur
             aruco_now = detect_aruco_fingertips(frame, live_bbox_for_aruco)
             with self._lock:
-                self._aruco_tips = aruco_now
+                for fn, val in aruco_now.items():
+                    self._aruco_tips[fn] = val
+                    self._aruco_tips_ts[fn] = now
+                stale_keys = [fn for fn, ts in self._aruco_tips_ts.items() if (now - ts) > self.aruco_hold_s]
+                for fn in stale_keys:
+                    self._aruco_tips.pop(fn, None)
+                    self._aruco_tips_ts.pop(fn, None)
 
             if should_trigger:
                 self._vlm_busy = True

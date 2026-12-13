@@ -228,6 +228,28 @@ def test_force_guard_and_crust_shear_classification():
     assert fg_bad["status"] == "CRUSH_RISK"
     assert fg_bad["crush_risk"] is True
 
+    fg_rock = evaluate_force_guard(15.0, compliance_mm2_per_n=2.1)
+    assert fg_rock["status"] == "ROCK_HARD"
+    assert "ROCK-HARD CRUST" in str(fg_rock["label"])
+
+    # Label stabilizer prevents 1-frame Croissant -> Soft Roll flicker
+    from paxini_grip.vision_vlm import WebcamVisionWorker
+
+    w = WebcamVisionWorker(camera_index=0, api_key="test-key")
+    assert w._stabilize_label("Croissant") == "Croissant"
+    assert w._stabilize_label("Soft Roll") == "Croissant"  # single-frame flicker ignored
+    assert w._stabilize_label("Soft Roll") == "Soft Roll"  # 2 consecutive frames confirm real change
+
+    # Quick firm press (85 ms @ 1.9 N) on vision-confirmed bread is accepted (not dropped as <100 ms)
+    vmap_q = ColumnCarvingBreadMap(length_mm=120.0, width_mm=60.0, height_mm=45.0)
+    quick_firm = FingerTouchFeatures(
+        "Ring-Tip", peak_fz_n=1.9, peak_kpa=260.0, contact_area_mm2=48.0,
+        compliance_mm2_per_n=25.0, crackle_drops=0.0, shear_ratio_mu=0.9,
+        taxel_cv=0.30, springback_pct=95.0, contact_duration_s=0.085,
+    )
+    sq = vmap_q.record_grasp([quick_firm], all_finger_names=["Ring-Tip", "Little-Tip"], override_xy_mm=(60.0, 0.0), vision_confirmed_bread=True)
+    assert sq["gate_is_bread"] is True and sq["grasp_count"] == 1
+
     assert classify_crust_shear(0.25)["code"] == "DRY_CRISP"
     assert classify_crust_shear(0.85)["code"] == "NORMAL_CRUST"
     assert classify_crust_shear(1.55)["code"] == "TACKY_SOGGY"

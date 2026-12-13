@@ -441,13 +441,15 @@ class VoxelColumn:
     tex_rgb: Optional[Tuple[int, int, int]] = None
 
 
-def evaluate_force_guard(fz_n: float) -> Dict[str, object]:
+def evaluate_force_guard(fz_n: float, compliance_mm2_per_n: Optional[float] = None) -> Dict[str, object]:
     """Non-destructive bread inspection force guard (FruitTouch, IEEE RA-L 2026).
 
-    Keeps human or robotic probing inside ``0.6–2.8 N`` so inspected bread stays 100% sellable
-    while immediately warning above ``3.5 N`` crush risk.
+    Keeps human or robotic probing inside ``0.6–2.8 N`` so inspected bread stays 100% sellable,
+    warns above ``3.5 N`` crush risk on soft bread, and explicitly distinguishes rock-hard stale
+    crust refusing to yield (``> 3.5 N`` with ``compliance < 12 mm²/N``).
     """
     fz = float(fz_n) if math.isfinite(fz_n) else 0.0
+    comp = float(compliance_mm2_per_n) if (compliance_mm2_per_n is not None and math.isfinite(compliance_mm2_per_n)) else float("nan")
     if fz < 0.60:
         return {
             "status": "LIGHT",
@@ -471,6 +473,14 @@ def evaluate_force_guard(fz_n: float) -> Dict[str, object]:
             "crush_risk": False,
             "color_rgb": (245, 158, 11),
             "label": f"🟡 FIRM PRESS ({fz:.2f} N — ease up slightly)",
+        }
+    if math.isfinite(comp) and comp < 12.0:
+        return {
+            "status": "ROCK_HARD",
+            "safe": False,
+            "crush_risk": False,
+            "color_rgb": (239, 68, 68),
+            "label": f"🔴 ROCK-HARD CRUST ({fz:.1f} N · {comp:.1f} mm²/N — refusing to yield!)",
         }
     return {
         "status": "CRUSH_RISK",
@@ -960,16 +970,16 @@ class ColumnCarvingBreadMap:
             return self.summary()
 
         gate_res = self.bread_gate.evaluate(finger_features)
-        # When Gemini Vision + ROI contact confirmed a real touch ON the bread, accept any
-        # firm press/pinch (>= 100 ms, >= 0.45 N) so real bread QA grades accurately (including
-        # thin slices and rock-hard stale crusts). Reject tiny noise flickers.
+        # When Gemini Vision + ROI/ArUco contact confirmed a real touch ON the bread, accept any
+        # firm press/pinch (>= 100 ms @ >= 0.45 N, OR crisp firm press >= 75 ms @ >= 1.20 N)
+        # so real bread QA grades accurately while still rejecting tiny micro-glitches.
         if vision_confirmed_bread and not gate_res.is_bread:
             max_dur = max(
                 (f.contact_duration_s for f in finger_features if math.isfinite(f.contact_duration_s)),
                 default=0.3,
             )
             max_fz = max((f.peak_fz_n for f in finger_features), default=0.0)
-            if max_dur >= 0.10 and max_fz >= 0.45:
+            if (max_dur >= 0.10 and max_fz >= 0.45) or (max_dur >= 0.075 and max_fz >= 1.20):
                 gate_res = BreadGateResult(
                     True, max(0.88, gate_res.bread_prob), "Bread (Vision + Paxini)",
                     f"Vision confirmed bread + Paxini measured press ({max_fz:.2f} N, {max_dur * 1000:.0f} ms)",

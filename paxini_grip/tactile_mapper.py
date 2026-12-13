@@ -1088,6 +1088,19 @@ def _log_camera_frame(
                 radii=3.2 if qa_code in ("REJECT", "ALERT") else 2.6,
             ),
         )
+        # Crisp glowing bread silhouette contour hugging the exact pastry/loaf shape at 30 fps!
+        if det.contour_uv and len(det.contour_uv) >= 4:
+            poly_px = [(float(x1) + u * bw, float(y1) + v * bh) for u, v in det.contour_uv]
+            rr.log(
+                "vision/camera/bread_contour",
+                rr.LineStrips2D(
+                    [poly_px],
+                    colors=[(col_main[0], col_main[1], col_main[2], 225)],
+                    radii=2.2 if qa_code in ("REJECT", "ALERT") else 1.6,
+                ),
+            )
+        else:
+            rr.log("vision/camera/bread_contour", rr.LineStrips2D([]))
         # Guided AR target reticles: bright active PRESS NEXT + remaining uninspected zones (clears once certified!)
         unexplored_targets: List[Tuple[str, float, float, bool]] = []
         if active_target is not None:
@@ -1145,6 +1158,7 @@ def _log_camera_frame(
     else:
         rr.log("vision/camera/bread_box", rr.Boxes2D(mins=[], sizes=[]))
         rr.log("vision/camera/bread_brackets", rr.LineStrips2D([]))
+        rr.log("vision/camera/bread_contour", rr.LineStrips2D([]))
         rr.log("vision/camera/targets", rr.Points2D(positions=[]))
         rr.log("vision/camera/tactile_pins_halo", rr.Points2D(positions=[]))
         rr.log("vision/camera/tactile_pins", rr.Points2D(positions=[]))

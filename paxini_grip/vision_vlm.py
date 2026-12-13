@@ -23,7 +23,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Deque, Dict, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -40,7 +40,8 @@ _GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{mod
 
 _BREAD_PROMPT = (
     "Locate the bread/pastry piece in this live bakery QA camera frame. "
-    "Tightly bound ONLY the visible bread itself — exclude fingers, hands, clothing, and background. "
+    "box_2d MUST tightly enclose the ENTIRE visible bread loaf/pastry from edge to edge (do not cut off corners or bottom), "
+    "while excluding fingers, hands, cast shadows, clothing, and desk background. "
     "Return ONLY valid JSON with these exact keys:\n"
     "{\n"
     '  "has_bread": true or false,\n'
@@ -89,6 +90,7 @@ class BreadVisionDetection:
     silhouette_mask: Optional[np.ndarray] = None    # 2D uint8 (H, W) binary mask inside bbox_xyxy
     crust_rgb: Optional[Tuple[int, int, int]] = None
     texture_rgb: Optional[np.ndarray] = None        # 3D uint8 (H, W, 3) RGB texture sampled from real bread
+    contour_uv: Optional[List[Tuple[float, float]]] = None  # Normalized closed bread silhouette outline in bbox (u, v)
 
 
 _PLACEHOLDER_PREFIXES = ("paste_", "your_", "sk-xxx", "replace_")
@@ -330,6 +332,65 @@ def extract_bread_silhouette(
     return fg_box, crust_rgb
 
 
+def refine_bbox_and_contour(
+    img_bgr: np.ndarray,
+    bbox_xyxy: Tuple[int, int, int, int],
+    silhouette_mask: np.ndarray,
+) -> Tuple[Tuple[int, int, int, int], np.ndarray, Optional[List[Tuple[float, float]]]]:
+    """Tight-snap a loose Gemini bbox onto the segmented GrabCut bread contour & return normalized outline.
+
+    Safely guards against collapsing onto tiny noise specs (requires >=45% width & height retention)
+    and returns ``(refined_bbox_xyxy, cropped_silhouette_mask, contour_uv)``.
+    """
+    h, w = img_bgr.shape[:2]
+    x1, y1, x2, y2 = bbox_xyxy
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    mask = (np.asarray(silhouette_mask) > 0).astype(np.uint8) * 255
+    mh, mw = mask.shape[:2]
+
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 12 or mw < 4 or mh < 4:
+        return bbox_xyxy, mask, None
+
+    # Map tight silhouette extents back into full-image pixel coords with 3 px breathing margin
+    sx = bw / float(mw)
+    sy = bh / float(mh)
+    mx1, mx2 = int(xs.min()), int(xs.max())
+    my1, my2 = int(ys.min()), int(ys.max())
+    nx1 = int(np.clip(round(x1 + mx1 * sx) - 3, 0, w - 2))
+    ny1 = int(np.clip(round(y1 + my1 * sy) - 3, 0, h - 2))
+    nx2 = int(np.clip(round(x1 + (mx2 + 1) * sx) + 3, nx1 + 2, w - 1))
+    ny2 = int(np.clip(round(y1 + (my2 + 1) * sy) + 3, ny1 + 2, h - 1))
+
+    # Only accept tight-snap when it stays well-formed (>=45% of original box span)
+    nbw, nbh = nx2 - nx1, ny2 - ny1
+    if nbw >= 0.45 * bw and nbh >= 0.45 * bh and nbw >= 20 and nbh >= 20:
+        refined_box = (nx1, ny1, nx2, ny2)
+        refined_sil = mask[my1 : my2 + 1, mx1 : mx2 + 1].copy()
+    else:
+        refined_box = bbox_xyxy
+        refined_sil = mask
+
+    contour_uv: Optional[List[Tuple[float, float]]] = None
+    if cv2 is not None and refined_sil.size > 0:
+        cnts, _ = cv2.findContours(refined_sil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            best = max(cnts, key=cv2.contourArea)
+            peri = cv2.arcLength(best, True)
+            if peri > 4.0:
+                approx = cv2.approxPolyDP(best, 0.012 * peri, True).reshape(-1, 2)
+                if len(approx) >= 4:
+                    sh, sw = refined_sil.shape[:2]
+                    pts = [
+                        (float(np.clip(px / max(1.0, sw - 1.0), 0.0, 1.0)), float(np.clip(py / max(1.0, sh - 1.0), 0.0, 1.0)))
+                        for px, py in approx
+                    ]
+                    pts.append(pts[0])  # close polygon cleanly
+                    contour_uv = pts
+
+    return refined_box, refined_sil, contour_uv
+
+
 def detect_bread_gemini(
     img_bgr: np.ndarray,
     api_key: str,
@@ -392,17 +453,25 @@ def detect_bread_gemini(
 
     det = parse_gemini_bread_json(text, w, h)
     if det.bbox_xyxy is not None:
-        x1, y1, x2, y2 = det.bbox_xyxy
         sil, crust_rgb = extract_bread_silhouette(img_bgr, det.bbox_xyxy, shape_hint=det.shape)
-        det.silhouette_mask = sil
+        ref_box, ref_sil, contour_uv = refine_bbox_and_contour(img_bgr, det.bbox_xyxy, sil)
+        det.bbox_xyxy = ref_box
+        det.silhouette_mask = ref_sil
         det.crust_rgb = crust_rgb
+        det.contour_uv = contour_uv
+        x1, y1, x2, y2 = ref_box
+        # Keep est_size_mm aspect ratio synced to the tight-snapped box
+        if det.est_size_mm is not None:
+            l_mm, _, h_mm = det.est_size_mm
+            aspect_hw = float(np.clip((y2 - y1) / max(1.0, float(x2 - x1)), 0.28, 2.2))
+            det.est_size_mm = (l_mm, float(np.clip(l_mm * aspect_hw, 28.0, 200.0)), h_mm)
         crop = img_bgr[y1:y2, x1:x2]
         if crop.size > 0:
             tex_bgr = cv2.resize(crop, (64, 64), interpolation=cv2.INTER_AREA)
             det.texture_rgb = tex_bgr[:, :, ::-1].copy()
         # Compute CIE L*a*b* browning index strictly on the segmented bread silhouette
         full_mask = np.zeros((h, w), dtype=np.uint8)
-        sil_full = cv2.resize(sil, (max(1, x2 - x1), max(1, y2 - y1)), interpolation=cv2.INTER_NEAREST)
+        sil_full = cv2.resize(ref_sil, (max(1, x2 - x1), max(1, y2 - y1)), interpolation=cv2.INTER_NEAREST)
         full_mask[y1:y2, x1:x2] = sil_full
         cc = crust_colour(img_bgr, mask=full_mask)
         det.browning_index = float(cc.get("vis_browning_index", float("nan")))
@@ -610,7 +679,7 @@ class FastBreadTracker:
         fused_score = 0.78 * max(0.0, best_val) + 0.22 * color_score
         self.last_score = fused_score
 
-        # Reject matches that wander onto dark clothing / non-bread background; hold steady during brief hand occlusion
+        # Reject matches that wander onto dark clothing / non-bread background; hold steady during hand occlusion
         if color_score < 0.24 or fused_score < 0.40:
             self._lost_frames += 1
             if self._lost_frames >= 35:
@@ -619,6 +688,11 @@ class FastBreadTracker:
             return self._current_xyxy(w, h), fused_score
 
         self._lost_frames = 0
+        # Hand-approach guard: when fingers descend over the bread BEFORE force hits threshold,
+        # similarity drops into [0.40, 0.56). Hold box rock-steady instead of dragging it with the hand!
+        if smooth and fused_score < 0.56:
+            return self._current_xyxy(w, h), fused_score
+
         # Map template center back to full-res coordinates; derive size from anchor (no runaway compounding)
         new_cx = (cand_x1 + best_tw * 0.5) / s
         new_cy = (cand_y1 + best_th * 0.5) / s
@@ -627,19 +701,22 @@ class FastBreadTracker:
         new_bh = float(np.clip(base_bh * best_scale, 28.0, h * 0.92))
 
         if smooth:
-            # Responsive yet silky EMA smoothing (tracks fast motion without box jitter)
-            a_pos = 0.55 if fused_score >= 0.55 else 0.30
-            a_sz = 0.22
-            self._box_f[0] = (1.0 - a_pos) * self._box_f[0] + a_pos * new_cx
-            self._box_f[1] = (1.0 - a_pos) * self._box_f[1] + a_pos * new_cy
-            self._box_f[2] = (1.0 - a_sz) * self._box_f[2] + a_sz * new_bw
-            self._box_f[3] = (1.0 - a_sz) * self._box_f[3] + a_sz * new_bh
+            # Stationary deadband: suppress tiny < 3.5 px pixel jitter so box stays laser-locked on resting bread!
+            shift_px = float(np.hypot(new_cx - self._box_f[0], new_cy - self._box_f[1]))
+            if shift_px >= 3.5:
+                a_pos = 0.55 if fused_score >= 0.65 else 0.30
+                self._box_f[0] = (1.0 - a_pos) * self._box_f[0] + a_pos * new_cx
+                self._box_f[1] = (1.0 - a_pos) * self._box_f[1] + a_pos * new_cy
+            if abs(new_bw - self._box_f[2]) >= 6.0 or abs(new_bh - self._box_f[3]) >= 6.0:
+                a_sz = 0.18
+                self._box_f[2] = (1.0 - a_sz) * self._box_f[2] + a_sz * new_bw
+                self._box_f[3] = (1.0 - a_sz) * self._box_f[3] + a_sz * new_bh
         else:
             self._box_f[:] = (new_cx, new_cy, new_bw, new_bh)
 
-        # Gentle online appearance adaptation ONLY on high-confidence untouched frames
-        if allow_adapt and fused_score >= 0.72 and cand_patch.shape[:2] == self._template.shape[:2]:
-            self._template = cv2.addWeighted(self._template, 0.93, cand_patch, 0.07, 0.0)
+        # Gentle online appearance adaptation ONLY on very high-confidence untouched frames
+        if allow_adapt and fused_score >= 0.78 and cand_patch.shape[:2] == self._template.shape[:2]:
+            self._template = cv2.addWeighted(self._template, 0.95, cand_patch, 0.05, 0.0)
 
         return self._current_xyxy(w, h), fused_score
 
@@ -1057,15 +1134,24 @@ class WebcamVisionWorker:
                         )
                         self._need_reanchor = True
 
-                # Smart rate-limit-proof VLM pacing: once 30 fps tracker has solid lock, refresh Gemini
-                # every >=6 s (3x fewer API calls -> zero HTTP 429 during long demo sessions!).
+                # Smart rate-limit-proof VLM pacing: once 30 fps tracker has solid lock on a well-formed loaf,
+                # refresh Gemini every >=6 s (3x fewer API calls). If the first box looked clipped/skinny,
+                # refresh faster (~1.8 s) to lock onto the full loaf!
+                box_well_formed = False
+                if self._live_det is not None and self._live_det.has_bread and self._live_det.bbox_xyxy is not None:
+                    bx1, by1, bx2, by2 = self._live_det.bbox_xyxy
+                    fh, fw = frame.shape[:2]
+                    bw_c, bh_c = max(1, bx2 - bx1), max(1, by2 - by1)
+                    area_frac = (bw_c * bh_c) / max(1.0, float(fw * fh))
+                    box_well_formed = (area_frac >= 0.025) and (0.32 <= (bh_c / bw_c) <= 2.4)
                 tracker_locked = (
                     self._tracker.active
+                    and box_well_formed
                     and self._live_det is not None
                     and self._live_det.has_bread
                     and self._live_det.track_score >= 0.50
                 )
-                steady_interval = max(self.vlm_interval_s * 3.0, 6.0) if tracker_locked else max(self.vlm_interval_s, 2.2)
+                steady_interval = max(self.vlm_interval_s * 3.0, 6.0) if tracker_locked else max(self.vlm_interval_s, 1.8)
                 should_trigger = (not self._vlm_busy) and (now >= self._vlm_backoff_until) and (
                     self._live_det is None
                     or (self._need_reanchor and (now - self._last_vlm_t) >= 0.9)

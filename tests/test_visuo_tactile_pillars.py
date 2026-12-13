@@ -432,3 +432,21 @@ def test_auto_tare_drift_guard_and_camera_box_verdict_flip():
 
     c_pass, _, l_pass = camera_box_style(det, qa_code="PASS", freshness_score=96.0, loaf_certified=True)
     assert c_pass == (46, 204, 113) and "CERTIFIED FRESH" in l_pass
+
+
+def test_grabcut_tight_snap_bbox_and_contour_extraction():
+    from paxini_grip.vision_vlm import refine_bbox_and_contour
+
+    img = np.zeros((480, 640, 3), dtype=np.uint8)
+    # Loose Gemini box (100, 100, 420, 340), actual bread silhouette occupies inner 65% of box
+    sil = np.zeros((60, 80), dtype=np.uint8)
+    cv2.ellipse(sil, (40, 30), (24, 18), 0, 0, 360, 255, -1)
+
+    ref_box, ref_sil, contour_uv = refine_bbox_and_contour(img, (100, 100, 420, 340), sil)
+    rx1, ry1, rx2, ry2 = ref_box
+    assert rx1 > 130 and rx2 < 390
+    assert ry1 > 120 and ry2 < 320
+    assert ref_sil.shape[0] > 10 and ref_sil.shape[1] > 10
+    assert contour_uv is not None and len(contour_uv) >= 5
+    assert contour_uv[0] == contour_uv[-1]  # closed polygon
+    assert all(0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 for u, v in contour_uv)

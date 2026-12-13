@@ -31,16 +31,21 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from .bakery_qa import (
+    DEFAULT_GOLDEN_LIBRARY_PATH,
     DEFAULT_GOLDEN_PATH,
     GoldenBreadReference,
+    GoldenLibrary,
     StalingForecast,
     build_golden_reference,
     compare_to_golden,
     compute_factory_roi,
+    extract_yuan_loading_profile,
     forecast_staling_avrami,
+    load_golden_library,
     load_golden_reference,
     load_recorded_session,
     normalize_episode_curve,
+    save_golden_library,
     save_golden_reference,
 )
 from .rerun_ui import (
@@ -65,6 +70,8 @@ from .voxel_map import (
     FingerTouchFeatures,
     baker_root_cause_diagnosis,
     classify_column_state,
+    classify_crust_shear,
+    evaluate_force_guard,
     extract_finger_touch_features,
     finger_anatomical_offsets,
     load_bread_gate,
@@ -299,9 +306,14 @@ def format_slam_summary_md(
     vision_det: Optional[BreadVisionDetection] = None,
     golden: Optional[GoldenBreadReference] = None,
     forecast: Optional[StalingForecast] = None,
+    live_yuan_5: Optional[Sequence[float]] = None,
+    live_peak_fz: float = 0.0,
+    aruco_active: Optional[Sequence[str]] = None,
 ) -> str:
-    """Markdown card showing Vision Sees vs. Paxini Feels, Stage-1 Gate, coverage & QA verdict."""
+    """Markdown card showing Vision Sees vs. Paxini Feels, Force Guard, Golden Delta & QA verdict."""
     cov = float(summary["coverage_pct"])
+    conf_pct = float(summary.get("mean_confidence_pct", cov))
+    certified = bool(summary.get("loaf_certified", False))
     grasps = int(summary["grasp_count"])
     rejected = int(summary.get("rejected_touches", 0))
     cursor_x = float(summary["cursor_x_mm"])
@@ -318,7 +330,6 @@ def format_slam_summary_md(
     gate_ok = summary.get("gate_is_bread")
     gate_pct = float(summary.get("gate_prob_pct", 0.0))
     gate_cat = str(summary.get("gate_category", "Waiting"))
-    gate_reason = str(summary.get("gate_reason", ""))
     cal_tag = "calibrated" if summary.get("gate_calibrated") else "physics-default"
 
     lines = [f"*{n_boards} board(s) · {n_fingers}×85 = {n_fingers * 85} taxels · mode=`{mode}`*"]
@@ -341,6 +352,8 @@ def format_slam_summary_md(
                 lines.append("🚨 **CAMERA BLIND:** Surface looks fresh, but **Paxini GEN4 caught an internal/crust defect!**")
         else:
             lines.append(f"📷 **CAMERA ({vision_det.source}):** ⛔ **No bread in view** — place bread under webcam")
+        if aruco_active:
+            lines.append(f"🎯 **ArUco 3D Tracking:** `{'`, `'.join(aruco_active)}` locked")
         if vision_det.error:
             lines.append(f"*VLM fallback note: {vision_det.error[:90]}*")
         lines.append("")
@@ -370,8 +383,8 @@ def format_slam_summary_md(
     tpa_sp = float(summary.get("tpa_springiness_pct", float("nan")))
     comp_m = float(summary.get("mean_compliance", float("nan")))
     crk_m = float(summary.get("mean_crackle", float("nan")))
+    crust_surf = str(summary.get("crust_surface", "—"))
     fresh = float(summary.get("freshness_score", float("nan")))
-    est_age = str(summary.get("est_bake_age", "Waiting for first press"))
 
     if math.isfinite(fresh):
         filled = int(round(fresh / 10.0))
@@ -383,19 +396,28 @@ def format_slam_summary_md(
     vis_ok = vision_det.visual_ok if (vision_det is not None and vision_det.has_bread) else None
     bi_val = vision_det.browning_index if (vision_det is not None and vision_det.has_bread) else float("nan")
     diagnosis = baker_root_cause_diagnosis(summary, visual_ok=vis_ok, browning_index=bi_val)
-    golden_line = compare_to_golden(summary, golden)["delta_line"] if (golden is not None and golden.is_custom) else ""
+    golden_line = (
+        compare_to_golden(summary, golden, live_yuan_5=live_yuan_5, visual_ok=vis_ok)["delta_line"]
+        if (golden is not None and (golden.is_custom or grasps > 0))
+        else ""
+    )
 
     lines.extend([
         score_hdr,
         f"**Verdict:** {summary['qa_label']}",
     ])
+    if certified:
+        lines.append(f"✅ **LOAF CERTIFIED** (`{grasps}` presses · `{conf_pct:.0f}%` 3D surface confidence)")
     if golden_line:
         lines.append(f"**vs. Fresh Baseline:** {golden_line}")
+    if active_fingers and live_peak_fz > 0.05:
+        fg = evaluate_force_guard(live_peak_fz)
+        lines.append(f"**Force Guard:** {fg['label']}")
     lines.extend([
         "",
         gate_banner,
         state_line,
-        f"**Map Coverage:** `{cov:.0f}%` (`{summary['explored_cols']}/{summary['total_cols']}` pts · `{grasps}` presses · `{rejected}` ignored)",
+        f"**3D Map Confidence:** `{conf_pct:.0f}%` (`{cov:.0f}%` direct · `{grasps}` presses · `{rejected}` ignored)",
         "",
         "| Tactile Metric | Live Value | Fresh Target |",
         "| :--- | :---: | :---: |",
@@ -403,6 +425,7 @@ def format_slam_summary_md(
         f"| 2-Press Recovery | `{f'{tpa_sp:.0f}%' if math.isfinite(tpa_sp) else 'press 2×'}` | `≥ 65%` |",
         f"| Softness (Area / Force) | `{f'{comp_m:.0f} mm²/N' if math.isfinite(comp_m) else '—'}` | `18–120` |",
         f"| Crust Crackle Drops | `{f'{crk_m:.1f}' if math.isfinite(crk_m) else '—'}` | `≥ 1 (crust)` |",
+        f"| Crust Surface (3-Axis Shear) | `{crust_surf}` | `Dry / Normal` |",
         "",
         f"**Diagnosis:** {diagnosis}",
         f"**Product:** **{bread_title}**",
@@ -633,10 +656,12 @@ def _log_voxel_map(
     pinch: bool,
     *,
     live_contact: Optional[Tuple[float, float, float]] = None,
+    live_contacts: Optional[Sequence[Tuple[float, float, float]]] = None,
     live_force_vec: Optional[Tuple[float, float, float]] = None,
+    tracked_finger_xy_mm: Optional[Dict[str, Tuple[float, float]]] = None,
 ) -> None:
     """Log the smooth webcam-textured deformable 3D Bread Digital Twin + 3D force vector."""
-    verts, tris, cols_rgb = vmap.to_deformable_mesh(live_contact=live_contact)
+    verts, tris, cols_rgb = vmap.to_deformable_mesh(live_contact=live_contact, live_contacts=live_contacts)
     if len(verts) > 0 and len(tris) > 0:
         rr.log(
             "slam/voxels/loaf",
@@ -661,12 +686,13 @@ def _log_voxel_map(
         fx, fy, _ = live_force_vec
         scale_mm = min(48.0, 14.0 * lfz)
         vec = (float(fx * 10.0), float(fy * 10.0), float(scale_mm))
+        fg_col = evaluate_force_guard(lfz)["color_rgb"]
         rr.log(
             "slam/voxels/force_arrow",
             rr.Arrows3D(
                 origins=[(lx, ly, vmap.height_mm * 0.85)],
                 vectors=[vec],
-                colors=[(255, 200, 50)],
+                colors=[fg_col],
                 radii=max(1.2, vmap.voxel_mm * 0.40),
             ),
         )
@@ -677,22 +703,37 @@ def _log_voxel_map(
     spread_scale = float(np.clip(min(vmap.length_mm, vmap.width_mm) / 65.0, 0.35, 1.0)) if vmap.shape_from_vision else 1.0
     probe_pos = []
     probe_cols = []
+    probe_lbls = []
     rejected = vmap.last_gate is not None and not vmap.last_gate.is_bread and not active_names
     cx_ref = live_contact[0] if live_contact is not None else vmap.cursor_x_mm
     cy_ref = live_contact[1] if live_contact is not None else 0.0
-    for name, (dx, dy) in zip(finger_names, offsets):
-        px = float(np.clip(cx_ref + dx * spread_scale, 3.0, vmap.length_mm - 3.0))
-        py = float(np.clip(cy_ref + dy * spread_scale, -vmap.width_mm * 0.45, vmap.width_mm * 0.45))
+    for idx, (name, (dx, dy)) in enumerate(zip(finger_names, offsets)):
+        if tracked_finger_xy_mm and name in tracked_finger_xy_mm:
+            px, py = tracked_finger_xy_mm[name]
+            px = float(np.clip(px, 3.0, vmap.length_mm - 3.0))
+            py = float(np.clip(py, -vmap.width_mm * 0.48, vmap.width_mm * 0.48))
+        else:
+            px = float(np.clip(cx_ref + dx * spread_scale, 3.0, vmap.length_mm - 3.0))
+            py = float(np.clip(cy_ref + dy * spread_scale, -vmap.width_mm * 0.45, vmap.width_mm * 0.45))
         probe_pos.append((px, py, vmap.height_mm + max(4.0, vmap.voxel_mm * 0.9)))
+        probe_lbls.append(f"F{idx + 1}")
         if name in active_names:
             probe_cols.append((255, 220, 75))
         elif rejected:
             probe_cols.append((239, 68, 68))
+        elif tracked_finger_xy_mm and name in tracked_finger_xy_mm:
+            probe_cols.append((56, 189, 248))
         else:
             probe_cols.append((120, 145, 165))
     rr.log(
         "slam/voxels/probes",
-        rr.Points3D(positions=probe_pos, colors=probe_cols, radii=max(1.8, vmap.voxel_mm * 0.55)),
+        rr.Points3D(
+            positions=probe_pos,
+            colors=probe_cols,
+            labels=probe_lbls,
+            radii=max(1.8, vmap.voxel_mm * 0.55),
+            show_labels=bool(tracked_finger_xy_mm),
+        ),
     )
 
 
@@ -909,10 +950,23 @@ def _log_camera_frame(
     det: Optional[BreadVisionDetection],
     tactile_pins: List[Tuple[float, float, Tuple[int, int, int], str]],
     target_zones: Optional[List[Tuple[str, float, float, bool]]] = None,
+    aruco_tips: Optional[Dict[str, Tuple[float, float, float, float, bool]]] = None,
+    active_target: Optional[Tuple[str, float, float, float]] = None,
 ) -> None:
-    """Log live 30 fps webcam RGB image, AR HUD box, uninspected target reticles, and anchored pins."""
+    """Log live 30 fps webcam RGB image, AR HUD box, uninspected target reticles, ArUco tips, and pins."""
     rgb = frame_bgr[:, :, ::-1]
     rr.log("vision/camera/frame", rr.Image(rgb))
+
+    if aruco_tips:
+        a_pos = [(v[0], v[1]) for v in aruco_tips.values()]
+        a_cols = [(255, 215, 65) if v[4] else (148, 163, 184) for v in aruco_tips.values()]
+        a_lbls = [f"🎯 {k}" for k in aruco_tips.keys()]
+        rr.log(
+            "vision/camera/aruco_tips",
+            rr.Points2D(positions=a_pos, colors=a_cols, labels=a_lbls, radii=6.2, show_labels=True),
+        )
+    else:
+        rr.log("vision/camera/aruco_tips", rr.Points2D(positions=[]))
 
     if det is not None and det.has_bread and det.bbox_xyxy is not None:
         x1, y1, x2, y2 = det.bbox_xyxy
@@ -940,16 +994,30 @@ def _log_camera_frame(
                 radii=2.6,
             ),
         )
-        # Guided AR target reticles on uninspected bread zones (turn off once inspected!)
-        unexplored_targets = [(z_name, x1 + u * bw, y1 + v * bh) for z_name, u, v, done in (target_zones or []) if not done]
+        # Guided AR target reticles: bright active PRESS NEXT + remaining uninspected zones (clears once certified!)
+        unexplored_targets: List[Tuple[str, float, float, bool]] = []
+        if active_target is not None:
+            az_name, au, av, _ = active_target
+            unexplored_targets.append((f"PRESS NEXT ({az_name})", x1 + au * bw, y1 + av * bh, True))
+            for z_name, u, v, done in (target_zones or []):
+                if not done and z_name != az_name:
+                    unexplored_targets.append((z_name, x1 + u * bw, y1 + v * bh, False))
+        elif target_zones:
+            # No active_target passed explicitly -> fall back to legacy zone rendering
+            for z_name, u, v, done in target_zones:
+                if not done:
+                    unexplored_targets.append((z_name, x1 + u * bw, y1 + v * bh, False))
+
         if unexplored_targets:
+            t_cols = [(46, 235, 195) if is_pri else (56, 189, 248) for _, _, _, is_pri in unexplored_targets]
+            t_rads = [7.2 if is_pri else 4.8 for _, _, _, is_pri in unexplored_targets]
             rr.log(
                 "vision/camera/targets",
                 rr.Points2D(
-                    positions=[(px, py) for _, px, py in unexplored_targets],
-                    colors=[(56, 189, 248)] * len(unexplored_targets),
-                    labels=[f"◎ {nm}" for nm, _, _ in unexplored_targets],
-                    radii=5.2,
+                    positions=[(px, py) for _, px, py, _ in unexplored_targets],
+                    colors=t_cols,
+                    labels=[f"◎ {nm}" for nm, _, _, _ in unexplored_targets],
+                    radii=t_rads,
                     show_labels=True,
                 ),
             )
@@ -1046,11 +1114,12 @@ def run_mapper(
 
         all_names = [n for n, _ in finger_specs]
         profiles = load_profiles(profiles_path)
+        golden_lib = load_golden_library(DEFAULT_GOLDEN_LIBRARY_PATH, legacy_path=golden_path)
         golden_ref = load_golden_reference(golden_path)
         gate = load_bread_gate(gate_path, enabled=not no_gate)
         print(
-            f"Golden Reference: {golden_ref.bread_type} "
-            f"({'custom ' + str(golden_path) if golden_ref.is_custom else 'AACC/TPA default'})"
+            f"Golden Library: {len(golden_lib.entries)} custom category ref(s) | "
+            f"default={golden_ref.bread_type}"
         )
         gate_desc = (
             f"calibrated ({gate_path})"
@@ -1071,6 +1140,8 @@ def run_mapper(
 
         finger_palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
         metrics_by_name: Dict[str, Dict[str, float]] = {}
+        rr.log("signals/fz/safe_max", rr.SeriesLines(colors=(46, 204, 113), names="Safe Max (2.8 N)", widths=1.0), static=True)
+        rr.log("signals/fz/crush_risk", rr.SeriesLines(colors=(239, 68, 68), names="Crush Limit (3.5 N)", widths=1.2), static=True)
         for idx, (name, slug) in enumerate(finger_specs):
             col = finger_palette[idx % len(finger_palette)]
             rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=f"F{idx + 1} · {name}", widths=2.0), static=True)
@@ -1104,11 +1175,17 @@ def run_mapper(
 
         summary = vmap.summary()
         latest_det: Optional[BreadVisionDetection] = None
+        latest_aruco: Dict[str, Tuple[float, float, float, float, bool]] = {}
         latest_forecast: Optional[StalingForecast] = None
+        latest_yuan_5: Optional[List[float]] = None
         tactile_pins: List[Tuple[float, float, Tuple[int, int, int], str]] = []
         batch_ledger: List[Dict[str, object]] = []
         recorded_curves: List[Tuple[List[float], List[float], List[float], List[float]]] = []
+        recorded_yuan_profiles: List[List[float]] = []
         episode_touch_uv: Optional[Tuple[float, float, float, float]] = None
+        episode_aruco_uv: Dict[str, Tuple[float, float]] = {}
+        episode_peak_fz: Dict[str, float] = {n: 0.0 for n in all_names}
+        episode_peak_taxels: Dict[str, List[Tuple[int, int, int]]] = {}
         last_sil_id: Optional[int] = None
         last_sculpt_meta: Optional[Tuple[str, float, float]] = None  # (bread_type, l_mm, w_mm)
         last_bread_name: str = "Bread"
@@ -1157,9 +1234,10 @@ def run_mapper(
                 if duration is not None and t_now >= duration:
                     break
 
-                # Stream live webcam + 30 fps tracked HUD bounding box into Rerun at ~25 fps
+                # Stream live webcam + 30 fps tracked HUD bounding box + ArUco fingertips into Rerun at ~25 fps
                 if cam_worker is not None and (now - last_cam_t) >= 0.036:
                     c_seq, c_bgr, c_ref_roi, c_det = cam_worker.snapshot()
+                    latest_aruco = cam_worker.snapshot_aruco()
                     if c_det is not None:
                         latest_det = c_det
                         # Auto-archive finished loaf into Factory Batch QA Ledger & reset when bread leaves frame > 2.5 s
@@ -1188,6 +1266,7 @@ def run_mapper(
                                 last_sil_id = None
                                 last_sculpt_meta = None
                                 latest_forecast = None
+                                latest_yuan_5 = None
                                 summary = vmap.summary()
                                 rr.set_time("session_s", duration=t_now)
                                 _log_voxel_map(rr, vmap, all_names, [], pinch)
@@ -1200,6 +1279,8 @@ def run_mapper(
                         else:
                             no_bread_since = None
                             last_bread_name = c_det.bread_type
+                            # Pillar 1: auto-match category-locked Golden Fresh baseline to Gemini bread type!
+                            golden_ref = golden_lib.match(c_det.bread_type)
                             # Morph textured 3D Digital Twin to this bread's real silhouette & size (with zero-jitter deadband)
                             if (
                                 (not in_contact)
@@ -1238,7 +1319,10 @@ def run_mapper(
                                         rr.TextDocument(
                                             format_slam_summary_md(
                                                 summary, [], mode=mode,
-                                                n_boards=len(workers), n_fingers=len(finger_specs), vision_det=latest_det,
+                                                n_boards=len(workers), n_fingers=len(finger_specs),
+                                                vision_det=latest_det, golden=golden_ref,
+                                                live_yuan_5=latest_yuan_5,
+                                                aruco_active=list(latest_aruco.keys()),
                                             ),
                                             media_type="text/markdown",
                                         ),
@@ -1255,11 +1339,20 @@ def run_mapper(
                                     })
                     if c_bgr is not None and c_seq != last_cam_seq:
                         rr.set_time("session_s", duration=t_now)
-                        _log_camera_frame(rr, c_bgr, latest_det, tactile_pins, target_zones=vmap.next_target_zones_uv())
+                        active_tgt = vmap.next_uncertain_target_uv()
+                        _log_camera_frame(
+                            rr, c_bgr, latest_det, tactile_pins,
+                            target_zones=(vmap.next_target_zones_uv() if active_tgt is not None else []),
+                            aruco_tips=latest_aruco,
+                            active_target=active_tgt,
+                        )
                         last_cam_seq = c_seq
                         last_cam_t = now
-                        # If currently touching bread, locate the exact (u_norm, v_norm) inside the live tracked box
+                        # If currently touching bread, track exact per-finger ArUco coords + ROI diff fallback
                         if in_contact and latest_det is not None and latest_det.has_bread and latest_det.bbox_xyxy is not None:
+                            for f_name, (_, _, u_a, v_a, on_b) in latest_aruco.items():
+                                if on_b:
+                                    episode_aruco_uv[f_name] = (u_a, v_a)
                             loc = locate_touch_in_roi(c_bgr, latest_det.bbox_xyxy, c_ref_roi)
                             if loc is not None:
                                 episode_touch_uv = loc
@@ -1296,6 +1389,10 @@ def run_mapper(
 
                     was_active[name] = is_active
 
+                if currently_active:
+                    rr.log("signals/fz/safe_max", rr.Scalars(2.8))
+                    rr.log("signals/fz/crush_risk", rr.Scalars(3.5))
+
                 if cam_worker is not None:
                     cam_worker.set_touch_active(bool(currently_active))
 
@@ -1304,6 +1401,9 @@ def run_mapper(
                     if not in_contact:
                         episode = {n: [] for n in all_names}
                         episode_touch_uv = None
+                        episode_aruco_uv = {}
+                        episode_peak_fz = {n: 0.0 for n in all_names}
+                        episode_peak_taxels = {}
                         in_contact = True
                         contact_start_t = t_now
                         last_glide_t = now
@@ -1317,6 +1417,10 @@ def run_mapper(
                             m = metrics_by_name[name]
                             tcv, rough = _taxel_texture_stats(pts)
                             episode[name].append((fx, fy, fz, m["area_mm2"], m["peak_kpa"], tcv, t_now, rough))
+                            # Pillar 4: capture lossless 85-taxel snapshot at peak Fz for exact replay!
+                            if fz > episode_peak_fz.get(name, 0.0) and pts:
+                                episode_peak_fz[name] = float(fz)
+                                episode_peak_taxels[name] = [(int(p[0]), int(p[1]), int(p[2])) for p in pts]
 
                     if mode == "glide" and (now - last_glide_t) >= 0.25:
                         dt_g = now - last_glide_t
@@ -1336,22 +1440,37 @@ def run_mapper(
                             _log_voxel_map(rr, vmap, all_names, currently_active, pinch)
                             _log_bread_conf(rr, summary)
 
-                    # Live 20 Hz real-time 3D bread squish + 3D force arrow + live TPA hysteresis loop!
+                    # Live 20 Hz real-time 3D bread squish + 3D force arrow + Force Guard!
                     if (t_now - last_ui_t) >= 0.05:
-                        # Pick strongest currently-pressing finger for live indentation & hysteresis trace
                         lead_name = max(currently_active, key=lambda n: metrics_by_name[n]["fz_n"])
                         lead_m = metrics_by_name[lead_name]
                         lead_ep = episode.get(lead_name, [])
                         l_fx, l_fy, l_fz = (lead_ep[-1][0], lead_ep[-1][1], lead_ep[-1][2]) if lead_ep else (0.0, 0.0, lead_m["fz_n"])
-                        if episode_touch_uv is not None:
+
+                        tracked_xy: Dict[str, Tuple[float, float]] = {}
+                        live_multi: List[Tuple[float, float, float]] = []
+                        for f_name, (_, _, u_a, v_a, on_b) in latest_aruco.items():
+                            if on_b:
+                                fx_m = float(np.clip(u_a * vmap.length_mm, 4.0, vmap.length_mm - 4.0))
+                                fy_m = float(np.clip((0.5 - v_a) * vmap.width_mm, -vmap.width_mm * 0.45, vmap.width_mm * 0.45))
+                                tracked_xy[f_name] = (fx_m, fy_m)
+                                if f_name in currently_active:
+                                    live_multi.append((fx_m, fy_m, metrics_by_name[f_name]["fz_n"]))
+
+                        if lead_name in tracked_xy:
+                            live_cx, live_cy = tracked_xy[lead_name]
+                        elif episode_touch_uv is not None:
                             live_cx = float(np.clip(episode_touch_uv[2] * vmap.length_mm, 4.0, vmap.length_mm - 4.0))
                             live_cy = float(np.clip((0.5 - episode_touch_uv[3]) * vmap.width_mm, -vmap.width_mm * 0.45, vmap.width_mm * 0.45))
                         else:
                             live_cx, live_cy = vmap.cursor_x_mm, 0.0
+
                         _log_voxel_map(
                             rr, vmap, all_names, currently_active, pinch,
                             live_contact=(live_cx, live_cy, l_fz),
+                            live_contacts=live_multi if live_multi else None,
                             live_force_vec=(l_fx, l_fy, l_fz),
+                            tracked_finger_xy_mm=tracked_xy if tracked_xy else None,
                         )
                         _log_hysteresis_loop(rr, episode[lead_name], in_contact=True, golden=golden_ref)
                         rr.log(
@@ -1361,6 +1480,9 @@ def run_mapper(
                                     summary, currently_active, mode=mode,
                                     n_boards=len(workers), n_fingers=len(finger_specs),
                                     vision_det=latest_det, golden=golden_ref, forecast=latest_forecast,
+                                    live_yuan_5=latest_yuan_5,
+                                    live_peak_fz=l_fz,
+                                    aruco_active=list(latest_aruco.keys()),
                                 ),
                                 media_type="text/markdown",
                             ),
@@ -1403,6 +1525,8 @@ def run_mapper(
                                 f"tcv={best_ft.taxel_cv:.2f} | dur={dur_ms:.0f}ms"
                             )
 
+                            has_visual_contact = (episode_touch_uv is not None) or bool(episode_aruco_uv)
+
                             # 1. Camera sees NO bread in frame -> reject immediately
                             if cam_worker is not None and latest_det is not None and not latest_det.has_bread:
                                 vmap.rejected_touches += 1
@@ -1413,8 +1537,8 @@ def run_mapper(
                                 msg = f"[REJECTED — NO BREAD IN CAMERA] {feat_summary}"
                                 print(f"  {msg}")
                                 sess_log.log(msg, {"event": "rejected_no_bread", **best_ft.to_dict()})
-                            # 2. Camera sees bread, but ZERO fingertip/deformation motion occurred INSIDE the bread box!
-                            elif cam_worker is not None and latest_det is not None and latest_det.has_bread and episode_touch_uv is None:
+                            # 2. Camera sees bread, but ZERO fingertip/ArUco contact occurred INSIDE the bread box!
+                            elif cam_worker is not None and latest_det is not None and latest_det.has_bread and not has_visual_contact:
                                 vmap.rejected_touches += 1
                                 summary = vmap.summary()
                                 summary["gate_is_bread"] = False
@@ -1425,9 +1549,22 @@ def run_mapper(
                                 sess_log.log(msg, {"event": "ignored_off_bread", **best_ft.to_dict()})
                             else:
                                 override_xy = None
+                                finger_xy_mm: Optional[Dict[str, Tuple[float, float]]] = None
                                 vis_ok_bread = False
                                 touch_uv_norm: Optional[Tuple[float, float]] = None
-                                if episode_touch_uv is not None and latest_det is not None and latest_det.has_bread and latest_det.bbox_xyxy is not None:
+
+                                if episode_aruco_uv and latest_det is not None and latest_det.has_bread:
+                                    finger_xy_mm = {
+                                        fn: (u_a * vmap.length_mm, (0.5 - v_a) * vmap.width_mm)
+                                        for fn, (u_a, v_a) in episode_aruco_uv.items()
+                                    }
+                                    if best_ft.finger_name in episode_aruco_uv:
+                                        touch_uv_norm = episode_aruco_uv[best_ft.finger_name]
+                                    else:
+                                        first_uv = next(iter(episode_aruco_uv.values()))
+                                        touch_uv_norm = first_uv
+                                    vis_ok_bread = True
+                                elif episode_touch_uv is not None and latest_det is not None and latest_det.has_bread and latest_det.bbox_xyxy is not None:
                                     _, _, u_norm, v_norm = episode_touch_uv
                                     touch_uv_norm = (u_norm, v_norm)
                                     override_xy = (
@@ -1441,9 +1578,13 @@ def run_mapper(
                                     all_finger_names=all_names,
                                     pinch=pinch,
                                     override_xy_mm=override_xy,
+                                    finger_xy_mm=finger_xy_mm,
                                     vision_confirmed_bread=vis_ok_bread,
                                 )
-                                _log_voxel_map(rr, vmap, all_names, [], pinch)
+                                _log_voxel_map(
+                                    rr, vmap, all_names, [], pinch,
+                                    tracked_finger_xy_mm=finger_xy_mm,
+                                )
                                 _log_bread_conf(rr, summary)
 
                                 col_state = classify_column_state(best_ft)
@@ -1462,9 +1603,14 @@ def run_mapper(
                                     tactile_pins.append((u_n, v_n, pin_rgb, pin_lbl))
 
                                 if summary["gate_is_bread"]:
-                                    norm_c = normalize_episode_curve(episode.get(best_ft.finger_name, []))
+                                    lead_samples = episode.get(best_ft.finger_name, [])
+                                    norm_c = normalize_episode_curve(lead_samples)
                                     if norm_c is not None:
                                         recorded_curves.append(norm_c)
+                                    yuan_5 = extract_yuan_loading_profile(lead_samples)
+                                    if yuan_5 is not None:
+                                        latest_yuan_5 = yuan_5
+                                        recorded_yuan_profiles.append(yuan_5)
                                     latest_forecast = forecast_staling_avrami(
                                         freshness_score=float(summary.get("freshness_score", float("nan"))),
                                         mean_compliance=float(summary.get("mean_compliance", float("nan"))),
@@ -1473,16 +1619,22 @@ def run_mapper(
                                         ref_compliance=golden_ref.ref_compliance_mm2_per_n,
                                     )
                                     _log_shelf_life_forecast(rr, latest_forecast)
+                                    cert_s = " | CERTIFIED" if summary.get("loaf_certified") else ""
                                     msg = (
                                         f"[BREAD Grasp #{summary['grasp_count']}] {feat_summary} | "
-                                        f"local={col_state} | shelf={latest_forecast.remaining_shelf_life_h:.0f}h | "
-                                        f"cov={summary['coverage_pct']:.0f}% | QA: {summary['qa_label']}"
+                                        f"local={col_state} | conf={summary['mean_confidence_pct']:.0f}%{cert_s} | "
+                                        f"QA: {summary['qa_label']}"
                                     )
                                     print(f"  {msg}")
-                                    ev_payload = {
-                                        "event": "bread_grasp", "grasp": summary["grasp_count"],
-                                        "local_state": col_state, "qa_code": summary["qa_code"],
-                                        "qa_label": summary["qa_label"], "touch_uv": touch_uv_norm,
+                                    ev_payload: Dict[str, object] = {
+                                        "event": "bread_grasp",
+                                        "grasp": summary["grasp_count"],
+                                        "finger_name": best_ft.finger_name,
+                                        "local_state": col_state,
+                                        "qa_code": summary["qa_code"],
+                                        "qa_label": summary["qa_label"],
+                                        "touch_uv": touch_uv_norm,
+                                        "aruco_tracked": bool(finger_xy_mm),
                                         "remaining_shelf_life_h": round(latest_forecast.remaining_shelf_life_h, 1),
                                         **best_ft.to_dict(),
                                     }
@@ -1491,6 +1643,11 @@ def run_mapper(
                                         ev_payload["curve_load_f"] = norm_c[1]
                                         ev_payload["curve_unload_a"] = norm_c[2]
                                         ev_payload["curve_unload_f"] = norm_c[3]
+                                    if yuan_5 is not None:
+                                        ev_payload["yuan_loading_5"] = yuan_5
+                                    # Pillar 4: lossless 85-taxel snapshot at peak Fz for exact future replay!
+                                    if best_ft.finger_name in episode_peak_taxels:
+                                        ev_payload["peak_taxels"] = episode_peak_taxels[best_ft.finger_name]
                                     sess_log.log(msg, ev_payload)
                                 else:
                                     msg = (
@@ -1514,6 +1671,8 @@ def run_mapper(
                                 summary, [], mode=mode,
                                 n_boards=len(workers), n_fingers=len(finger_specs),
                                 vision_det=latest_det, golden=golden_ref, forecast=latest_forecast,
+                                live_yuan_5=latest_yuan_5,
+                                aruco_active=list(latest_aruco.keys()),
                             ),
                             media_type="text/markdown",
                         ),
@@ -1529,7 +1688,8 @@ def run_mapper(
         final = vmap.summary()
         print(
             f"\n=== Final Bread Map ({final['grasp_count']} bread grasps, "
-            f"{final['rejected_touches']} non-bread rejected, {final['coverage_pct']:.0f}% coverage) ===\n"
+            f"{final['rejected_touches']} non-bread rejected, {final['coverage_pct']:.0f}% coverage, "
+            f"{final['mean_confidence_pct']:.0f}% confidence) ===\n"
             f"  Bread Type : {(latest_det.bread_type if (latest_det and latest_det.has_bread) else final['bread_type'])}\n"
             f"  QA Verdict : {final['qa_label']}\n"
             f"  Defect Zone: {final['defect_zone']}\n"
@@ -1543,16 +1703,21 @@ def run_mapper(
 
         if save_golden_label and vmap.touch_history:
             g_out = golden_path or DEFAULT_GOLDEN_PATH
+            lib_out = DEFAULT_GOLDEN_LIBRARY_PATH if g_out == DEFAULT_GOLDEN_PATH else (g_out.parent / "golden_library.json")
             g_ref = build_golden_reference(
                 save_golden_label,
                 [f.compliance_mm2_per_n for f in vmap.touch_history],
                 [f.springback_pct for f in vmap.touch_history],
                 [f.crackle_drops for f in vmap.touch_history],
                 recorded_curves,
+                yuan_profiles=recorded_yuan_profiles,
             )
             save_golden_reference(g_out, g_ref)
+            cat_key = golden_lib.upsert(g_ref)
+            save_golden_library(lib_out, golden_lib)
             print(
-                f"  Saved Golden Fresh Reference {save_golden_label!r} ({g_ref.n_grasps} real grasps) -> {g_out}"
+                f"  Saved Golden Fresh Reference {save_golden_label!r} (category={cat_key!r}, "
+                f"{g_ref.n_grasps} real grasps) -> {g_out} & {lib_out}"
             )
     finally:
         if cam_worker is not None:
@@ -1615,8 +1780,10 @@ def run_replay(
     if not events:
         raise RuntimeError(f"No recorded events found in {jsonl_path}")
 
+    golden_lib = load_golden_library(DEFAULT_GOLDEN_LIBRARY_PATH, legacy_path=golden_path)
     golden_ref = load_golden_reference(golden_path)
     finger_specs = [("Ring-Tip", "ring_tip"), ("Little-Tip", "little_tip")]
+    slug_by_name = dict(finger_specs)
     all_names = [n for n, _ in finger_specs]
 
     _connect_or_spawn_rerun(rr, "paxini_tactile_replay", spawn=spawn, no_viewer=no_viewer)
@@ -1625,6 +1792,8 @@ def run_replay(
         make_active=True,
         make_default=True,
     )
+    rr.log("signals/fz/safe_max", rr.SeriesLines(colors=(46, 204, 113), names="Safe Max (2.8 N)", widths=1.0), static=True)
+    rr.log("signals/fz/crush_risk", rr.SeriesLines(colors=(239, 68, 68), names="Crush Limit (3.5 N)", widths=1.2), static=True)
     finger_palette = [(68, 206, 188), (245, 180, 72)]
     for idx, (name, slug) in enumerate(finger_specs):
         col = finger_palette[idx % len(finger_palette)]
@@ -1674,6 +1843,8 @@ def run_replay(
     vmap = ColumnCarvingBreadMap()
     batch_ledger: List[Dict[str, object]] = []
     recorded_curves: List[Tuple[List[float], List[float], List[float], List[float]]] = []
+    recorded_yuan_profiles: List[List[float]] = []
+    latest_yuan_5: Optional[List[float]] = None
     latest_det: Optional[BreadVisionDetection] = None
     latest_forecast: Optional[StalingForecast] = None
     t_sim = 0.0
@@ -1688,6 +1859,7 @@ def run_replay(
             shape_kind = str(ev.get("shape", "elongated"))
             b_type = str(ev.get("bread_type", "Recorded Bread"))
             bi = float(ev.get("bi", float("nan")))
+            golden_ref = golden_lib.match(b_type)
 
             # Archive previous loaf if switching bread type after real grasps
             if vmap.grasp_count > 0 and latest_det is not None and latest_det.bread_type != b_type:
@@ -1702,6 +1874,7 @@ def run_replay(
                     "qa_code": str(done_s.get("qa_code", "PASS")),
                 })
                 vmap.reset()
+                latest_yuan_5 = None
 
             if vmap.grasp_count == 0:
                 yy, xx = np.mgrid[0:32, 0:32]
@@ -1730,8 +1903,12 @@ def run_replay(
             t_sim += 0.25
 
         elif ev_type == "bread_grasp":
+            rec_finger = str(ev.get("finger_name", "Ring-Tip"))
+            if rec_finger not in coords_by_name:
+                rec_finger = "Ring-Tip"
+            rec_slug = slug_by_name[rec_finger]
             ft = FingerTouchFeatures(
-                finger_name="Ring-Tip",
+                finger_name=rec_finger,
                 peak_fz_n=float(ev.get("peak_fz_n", 1.0)),
                 peak_kpa=float(ev.get("peak_kpa", 150.0)),
                 contact_area_mm2=float(ev.get("contact_area_mm2", 55.0)),
@@ -1757,16 +1934,23 @@ def run_replay(
             norm_c = normalize_episode_curve(samples)
             if norm_c is not None:
                 recorded_curves.append(norm_c)
+            raw_y5 = ev.get("yuan_loading_5")
+            y5 = [float(v) for v in raw_y5] if (isinstance(raw_y5, list) and len(raw_y5) == 5) else extract_yuan_loading_profile(samples)
+            if y5 is not None:
+                latest_yuan_5 = y5
+                recorded_yuan_profiles.append(y5)
 
             # Frame A: Active press indentation on the 3D Digital Twin + live 85-taxel fingertip dome!
             rr.set_time("session_s", duration=t_sim)
-            active_pts = _project_recorded_taxels(ev, coords_by_name["Ring-Tip"], ft)
+            active_pts = _project_recorded_taxels(ev, coords_by_name[rec_finger], ft)
             fx_rec = float(ft.shear_ratio_mu * ft.peak_fz_n * 0.35)
-            m_act = compute_contact_metrics(coords_by_name["Ring-Tip"], fx_rec, 0.0, ft.peak_fz_n, active_pts, 85)
-            metrics_by_name["Ring-Tip"] = m_act
-            log_finger_frame(rr, "ring_tip", coords_by_name["Ring-Tip"], normals_by_name["Ring-Tip"], m_act, active_pts, show_arrows=True)
+            m_act = compute_contact_metrics(coords_by_name[rec_finger], fx_rec, 0.0, ft.peak_fz_n, active_pts, 85)
+            metrics_by_name[rec_finger] = m_act
+            log_finger_frame(rr, rec_slug, coords_by_name[rec_finger], normals_by_name[rec_finger], m_act, active_pts, show_arrows=True)
+            rr.log("signals/fz/safe_max", rr.Scalars(2.8))
+            rr.log("signals/fz/crush_risk", rr.Scalars(3.5))
             _log_voxel_map(
-                rr, vmap, all_names, ["Ring-Tip"], False,
+                rr, vmap, all_names, [rec_finger], False,
                 live_contact=(cx, cy, ft.peak_fz_n),
                 live_force_vec=(fx_rec, 0.0, ft.peak_fz_n),
             )
@@ -1777,9 +1961,11 @@ def run_replay(
             # Frame B: Release + bounce-back + carve QA + update 72h Avrami forecast
             t_sim += max(0.35, min(1.5, ft.contact_duration_s))
             rr.set_time("session_s", duration=t_sim)
-            m_idle = compute_contact_metrics(coords_by_name["Ring-Tip"], 0.0, 0.0, 0.0, zero_85, 85)
-            metrics_by_name["Ring-Tip"] = m_idle
-            log_finger_frame(rr, "ring_tip", coords_by_name["Ring-Tip"], normals_by_name["Ring-Tip"], m_idle, zero_85, show_arrows=True)
+            m_idle = compute_contact_metrics(coords_by_name[rec_finger], 0.0, 0.0, 0.0, zero_85, 85)
+            metrics_by_name[rec_finger] = m_idle
+            log_finger_frame(rr, rec_slug, coords_by_name[rec_finger], normals_by_name[rec_finger], m_idle, zero_85, show_arrows=True)
+            rr.log("signals/fz/safe_max", rr.Scalars(2.8))
+            rr.log("signals/fz/crush_risk", rr.Scalars(3.5))
             summary = vmap.record_grasp(
                 [ft], all_finger_names=all_names, override_xy_mm=(cx, cy), vision_confirmed_bread=True
             )
@@ -1797,6 +1983,7 @@ def run_replay(
                     format_slam_summary_md(
                         summary, [], mode="replay", n_boards=1, n_fingers=2,
                         vision_det=latest_det, golden=golden_ref, forecast=latest_forecast,
+                        live_yuan_5=latest_yuan_5,
                     ),
                     media_type="text/markdown",
                 ),
@@ -1832,15 +2019,22 @@ def run_replay(
 
     if save_golden_label and vmap.touch_history:
         g_out = golden_path or DEFAULT_GOLDEN_PATH
+        lib_out = DEFAULT_GOLDEN_LIBRARY_PATH if g_out == DEFAULT_GOLDEN_PATH else (g_out.parent / "golden_library.json")
         g_ref = build_golden_reference(
             save_golden_label,
             [f.compliance_mm2_per_n for f in vmap.touch_history],
             [f.springback_pct for f in vmap.touch_history],
             [f.crackle_drops for f in vmap.touch_history],
             recorded_curves,
+            yuan_profiles=recorded_yuan_profiles,
         )
         save_golden_reference(g_out, g_ref)
-        print(f"Saved Golden Fresh Reference {save_golden_label!r} ({g_ref.n_grasps} real grasps) -> {g_out}")
+        cat_key = golden_lib.upsert(g_ref)
+        save_golden_library(lib_out, golden_lib)
+        print(
+            f"Saved Golden Fresh Reference {save_golden_label!r} (category={cat_key!r}, "
+            f"{g_ref.n_grasps} real grasps) -> {g_out} & {lib_out}"
+        )
     return 0
 
 

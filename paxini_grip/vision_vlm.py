@@ -726,6 +726,96 @@ def locate_touch_in_bbox(
     return locate_touch_in_roi(live_bgr, bbox_xyxy, ref_roi, diff_thr=diff_thr)
 
 
+DEFAULT_ARUCO_FINGER_MAP: Dict[int, str] = {
+    0: "Ring-Tip",
+    1: "Little-Tip",
+    2: "B2-Ring-Tip",
+    3: "B2-Little-Tip",
+}
+_ARUCO_DETECTOR_CACHE = None
+
+
+def _get_aruco_detector():
+    """Return a cached OpenCV DICT_4X4_50 detector (compatible with OpenCV 4.7+ and 5.x)."""
+    global _ARUCO_DETECTOR_CACHE
+    if cv2 is None or not hasattr(cv2, "aruco"):
+        return None
+    if _ARUCO_DETECTOR_CACHE is None:
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        if hasattr(cv2.aruco, "ArucoDetector"):
+            params = cv2.aruco.DetectorParameters()
+            params.minMarkerPerimeterRate = 0.015
+            params.cornerRefinementMethod = getattr(cv2.aruco, "CORNER_REFINE_SUBPIX", 1)
+            _ARUCO_DETECTOR_CACHE = ("new", cv2.aruco.ArucoDetector(dictionary, params))
+        else:
+            params = cv2.aruco.DetectorParameters_create()
+            _ARUCO_DETECTOR_CACHE = ("old", dictionary, params)
+    return _ARUCO_DETECTOR_CACHE
+
+
+def detect_aruco_fingertips(
+    frame_bgr: np.ndarray,
+    bbox_xyxy: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    finger_id_map: Optional[Dict[int, str]] = None,
+    box_margin: float = 0.22,
+) -> Dict[str, Tuple[float, float, float, float, bool]]:
+    """Detect printed 12 mm ArUco fingertip markers (DICT_4X4_50, ID 0/1) in `frame_bgr`.
+
+    Inspired by VTacO / VTacOH (arXiv:2303.14498): tracks each fingertip independently at 30 fps
+    from a single overhead webcam without a robot arm or depth camera.
+
+    Returns:
+        Dict mapping ``finger_name -> (px, py, u_norm, v_norm, on_bread)`` where ``(px, py)``
+        is the marker centroid in image pixels, ``(u_norm, v_norm)`` is its normalized coordinate
+        inside ``bbox_xyxy`` (clamped to ``[0.06, 0.94]``), and ``on_bread`` is True when the
+        marker sits inside or within ``box_margin`` of the bread bounding box (accounting for the
+        back-of-fingertip sticker offset relative to the dome apex).
+    """
+    det = _get_aruco_detector()
+    if det is None or frame_bgr is None or frame_bgr.size == 0:
+        return {}
+
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if frame_bgr.ndim == 3 else frame_bgr
+    if det[0] == "new":
+        corners, ids, _ = det[1].detectMarkers(gray)
+    else:
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, det[1], parameters=det[2])
+
+    if ids is None or len(ids) == 0:
+        return {}
+
+    id_map = finger_id_map if finger_id_map is not None else DEFAULT_ARUCO_FINGER_MAP
+    h, w = gray.shape[:2]
+    out: Dict[str, Tuple[float, float, float, float, bool]] = {}
+
+    for corner_arr, raw_id in zip(corners, ids.ravel()):
+        mid = int(raw_id)
+        f_name = id_map.get(mid)
+        if f_name is None:
+            continue
+        pts = np.asarray(corner_arr, dtype=float).reshape(-1, 2)
+        px = float(np.mean(pts[:, 0]))
+        py = float(np.mean(pts[:, 1]))
+
+        if bbox_xyxy is not None:
+            x1, y1, x2, y2 = bbox_xyxy
+            bw = max(1.0, float(x2 - x1))
+            bh = max(1.0, float(y2 - y1))
+            u_raw = (px - x1) / bw
+            v_raw = (py - y1) / bh
+            on_bread = (-box_margin <= u_raw <= 1.0 + box_margin) and (-box_margin <= v_raw <= 1.0 + box_margin)
+            u_norm = float(np.clip(u_raw, 0.06, 0.94))
+            v_norm = float(np.clip(v_raw, 0.06, 0.94))
+        else:
+            on_bread = False
+            u_norm = float(np.clip(px / max(1, w), 0.06, 0.94))
+            v_norm = float(np.clip(py / max(1, h), 0.06, 0.94))
+        out[f_name] = (px, py, u_norm, v_norm, on_bread)
+
+    return out
+
+
 class WebcamVisionWorker:
     """Background 30 fps webcam capture + fast Gemini anchor + zero-lag real-time bread tracker."""
 
@@ -754,6 +844,7 @@ class WebcamVisionWorker:
         self._ref_roi_bgr: Optional[np.ndarray] = None
         self._anchor_det: Optional[BreadVisionDetection] = None
         self._live_det: Optional[BreadVisionDetection] = None
+        self._aruco_tips: Dict[str, Tuple[float, float, float, float, bool]] = {}
         self._frame_seq = 0
         self._touch_active = False
         self._vlm_busy = False
@@ -921,6 +1012,16 @@ class WebcamVisionWorker:
                     or (self._need_reanchor and (now - self._last_vlm_t) >= 0.7)
                     or ((not self._touch_active) and (now - self._last_vlm_t) >= self.vlm_interval_s)
                 )
+                live_bbox_for_aruco = (
+                    self._live_det.bbox_xyxy
+                    if (self._live_det is not None and self._live_det.has_bread)
+                    else None
+                )
+
+            # Fast (<1.5 ms) 30 fps ArUco fingertip pose detection outside lock
+            aruco_now = detect_aruco_fingertips(frame, live_bbox_for_aruco)
+            with self._lock:
+                self._aruco_tips = aruco_now
 
             if should_trigger:
                 self._vlm_busy = True
@@ -940,6 +1041,10 @@ class WebcamVisionWorker:
                 None if self._ref_roi_bgr is None else self._ref_roi_bgr.copy(),
                 self._live_det,
             )
+
+    def snapshot_aruco(self) -> Dict[str, Tuple[float, float, float, float, bool]]:
+        with self._lock:
+            return dict(self._aruco_tips)
 
     def close(self) -> None:
         self._stop.set()

@@ -427,6 +427,10 @@ class VoxelColumn:
     carved_height_mm: float
     state: str = "unexplored"
     updates: int = 0
+    confidence: float = 0.0                # 0.0 (unexplored) .. 1.0 (directly probed) — GPIS/RBF field
+    inferred_state: str = "unexplored"     # RBF-interpolated state for smooth visual feathering
+    inferred_weight: float = 0.0           # Accumulated Gaussian kernel weight for smooth interpolation
+    inferred_compliance: float = float("nan")
     peak_fz_n: float = float("nan")
     peak_kpa: float = float("nan")
     compliance_mm2_per_n: float = float("nan")
@@ -435,6 +439,58 @@ class VoxelColumn:
     taxel_cv: float = float("nan")
     last_finger: str = ""
     tex_rgb: Optional[Tuple[int, int, int]] = None
+
+
+def evaluate_force_guard(fz_n: float) -> Dict[str, object]:
+    """Non-destructive bread inspection force guard (FruitTouch, IEEE RA-L 2026).
+
+    Keeps human or robotic probing inside ``0.6–2.8 N`` so inspected bread stays 100% sellable
+    while immediately warning above ``3.5 N`` crush risk.
+    """
+    fz = float(fz_n) if math.isfinite(fz_n) else 0.0
+    if fz < 0.60:
+        return {
+            "status": "LIGHT",
+            "safe": True,
+            "crush_risk": False,
+            "color_rgb": (148, 163, 184),
+            "label": f"⚪ LIGHT TOUCH ({fz:.2f} N — press to 0.6–2.8 N)",
+        }
+    if fz <= 2.80:
+        return {
+            "status": "SAFE",
+            "safe": True,
+            "crush_risk": False,
+            "color_rgb": (46, 204, 113),
+            "label": f"🟢 SAFE NON-DESTRUCTIVE ({fz:.2f} N · Bread 100% Sellable)",
+        }
+    if fz <= 3.50:
+        return {
+            "status": "FIRM",
+            "safe": True,
+            "crush_risk": False,
+            "color_rgb": (245, 158, 11),
+            "label": f"🟡 FIRM PRESS ({fz:.2f} N — ease up slightly)",
+        }
+    return {
+        "status": "CRUSH_RISK",
+        "safe": False,
+        "crush_risk": True,
+        "color_rgb": (239, 68, 68),
+        "label": f"🔴 CRUSH RISK ({fz:.2f} N > 3.5 N — too hard for sellable bread!)",
+    }
+
+
+def classify_crust_shear(shear_ratio_mu: float) -> Dict[str, object]:
+    """Classify crust surface dryness/stickiness from Paxini 3-axis tangential shear ratio ``Fxy/Fz``."""
+    if not math.isfinite(shear_ratio_mu):
+        return {"code": "UNKNOWN", "label": "—", "tacky": False}
+    mu = float(shear_ratio_mu)
+    if mu >= 0.55:
+        return {"code": "TACKY_SOGGY", "label": f"Tacky / Soggy (μ={mu:.2f})", "tacky": True}
+    if mu >= 0.28:
+        return {"code": "NORMAL_CRUST", "label": f"Normal Crust (μ={mu:.2f})", "tacky": False}
+    return {"code": "DRY_CRISP", "label": f"Dry / Crisp (μ={mu:.2f})", "tacky": False}
 
 
 def extract_finger_touch_features(
@@ -826,6 +882,10 @@ class ColumnCarvingBreadMap:
             indent_frac = min(indent_frac, 0.14)
 
         r2_max = self.footprint_radius_mm ** 2
+        # Touch-GS / GPIS Gaussian RBF neighborhood spreads continuous confidence & stiffness smoothly
+        sigma = max(self.footprint_radius_mm * 1.45, 20.0)
+        r_inf2 = (max(self.footprint_radius_mm * 3.2, 42.0)) ** 2
+        inv_2sig2 = 0.5 / (sigma * sigma)
         carved = 0
         for col in self.columns:
             dx = col.x_mm - cx_mm
@@ -836,6 +896,10 @@ class ColumnCarvingBreadMap:
                 col.carved_height_mm = max(6.0, col.nominal_height_mm * (1.0 - indent_frac * (0.45 + 0.55 * falloff)))
                 col.state = state
                 col.updates += 1
+                col.confidence = 1.0
+                col.inferred_state = state
+                col.inferred_weight += 1.0
+                col.inferred_compliance = feat.compliance_mm2_per_n
                 col.peak_fz_n = feat.peak_fz_n
                 col.peak_kpa = feat.peak_kpa
                 col.compliance_mm2_per_n = feat.compliance_mm2_per_n
@@ -844,6 +908,22 @@ class ColumnCarvingBreadMap:
                 col.taxel_cv = feat.taxel_cv
                 col.last_finger = feat.finger_name
                 carved += 1
+            elif d2 <= r_inf2:
+                w = math.exp(-d2 * inv_2sig2)
+                if w >= 0.08:
+                    col.confidence = max(col.confidence, min(0.92, w))
+                    if col.updates == 0:
+                        if col.inferred_weight <= 1e-6 or not math.isfinite(col.inferred_compliance):
+                            col.inferred_compliance = feat.compliance_mm2_per_n
+                            col.inferred_state = state
+                        else:
+                            tot_w = col.inferred_weight + w
+                            col.inferred_compliance = (
+                                col.inferred_compliance * col.inferred_weight + feat.compliance_mm2_per_n * w
+                            ) / tot_w
+                            if w >= col.inferred_weight * 0.55:
+                                col.inferred_state = state
+                        col.inferred_weight += w
         return carved
 
     def _update_bayesian_posteriors(self, feat: FingerTouchFeatures) -> None:
@@ -866,6 +946,7 @@ class ColumnCarvingBreadMap:
         pinch: bool = False,
         advance_step_mm: Optional[float] = None,
         override_xy_mm: Optional[Tuple[float, float]] = None,
+        finger_xy_mm: Optional[Dict[str, Tuple[float, float]]] = None,
         vision_confirmed_bread: bool = False,
     ) -> Dict[str, object]:
         if not finger_features:
@@ -903,13 +984,22 @@ class ColumnCarvingBreadMap:
 
         offsets = finger_anatomical_offsets(len(all_finger_names), pinch=pinch)
         # Scale finger spread down gracefully on small slices/rolls so contacts land inside the silhouette
-        spread_scale = float(np.clip(min(self.length_mm, self.width_mm) / 65.0, 0.35, 1.0)) if override_xy_mm is not None else 1.0
+        spread_scale = float(np.clip(min(self.length_mm, self.width_mm) / 65.0, 0.35, 1.0)) if (override_xy_mm is not None or finger_xy_mm) else 1.0
         offset_map = {n: (dx * spread_scale, dy * spread_scale) for n, (dx, dy) in zip(all_finger_names, offsets)}
 
-        x_center = float(np.clip(override_xy_mm[0], 4.0, self.length_mm - 4.0)) if override_xy_mm is not None else self.cursor_x_mm
-        y_shift = float(np.clip(override_xy_mm[1], -self.width_mm * 0.46, self.width_mm * 0.46)) if override_xy_mm is not None else 0.0
         if override_xy_mm is not None:
+            x_center = float(np.clip(override_xy_mm[0], 4.0, self.length_mm - 4.0))
+            y_shift = float(np.clip(override_xy_mm[1], -self.width_mm * 0.46, self.width_mm * 0.46))
             self.cursor_x_mm = x_center
+        elif finger_xy_mm:
+            xs = [float(np.clip(p[0], 4.0, self.length_mm - 4.0)) for p in finger_xy_mm.values()]
+            ys = [float(np.clip(p[1], -self.width_mm * 0.46, self.width_mm * 0.46)) for p in finger_xy_mm.values()]
+            x_center = float(np.mean(xs))
+            y_shift = float(np.mean(ys))
+            self.cursor_x_mm = x_center
+        else:
+            x_center = self.cursor_x_mm
+            y_shift = 0.0
 
         carved_cols = 0
         # Only carve with fingers that actually carried load (>= 35% of primary finger Fz),
@@ -917,8 +1007,14 @@ class ColumnCarvingBreadMap:
         max_fz = max((f.peak_fz_n for f in finger_features), default=0.0)
         load_feats = [f for f in finger_features if f.peak_fz_n >= max(0.20, 0.35 * max_fz)] or list(finger_features)
         for feat in load_feats:
-            dx, dy = offset_map.get(feat.finger_name, (0.0, 0.0))
-            carved_cols += self._carve_patch(x_center + dx, y_shift + dy, feat)
+            if finger_xy_mm and feat.finger_name in finger_xy_mm:
+                fx_mm, fy_mm = finger_xy_mm[feat.finger_name]
+                px = float(np.clip(fx_mm, 4.0, self.length_mm - 4.0))
+                py = float(np.clip(fy_mm, -self.width_mm * 0.46, self.width_mm * 0.46))
+            else:
+                dx, dy = offset_map.get(feat.finger_name, (0.0, 0.0))
+                px, py = x_center + dx, y_shift + dy
+            carved_cols += self._carve_patch(px, py, feat)
             self.touch_history.append(feat)
             self._update_bayesian_posteriors(feat)
 
@@ -939,7 +1035,7 @@ class ColumnCarvingBreadMap:
 
         self.grasp_count += 1
 
-        if override_xy_mm is None:
+        if override_xy_mm is None and not finger_xy_mm:
             step = advance_step_mm if advance_step_mm is not None else (54.0 if len(all_finger_names) >= 3 else 46.0)
             next_x = self.cursor_x_mm + step
             if next_x > self.length_mm - 22.0:
@@ -1012,6 +1108,8 @@ class ColumnCarvingBreadMap:
                 qa_action = "Squeeze & hold real bread (>= 0.4 s) to pass Stage-1 Bread Gate"
             return {
                 "coverage_pct": 0.0,
+                "mean_confidence_pct": 0.0,
+                "loaf_certified": False,
                 "explored_cols": 0,
                 "total_cols": total,
                 "grasp_count": self.grasp_count,
@@ -1033,6 +1131,8 @@ class ColumnCarvingBreadMap:
                 "mean_crackle": float("nan"),
                 "mean_compliance": float("nan"),
                 "mean_springback_pct": float("nan"),
+                "mean_shear_mu": float("nan"),
+                "crust_surface": "—",
                 "tpa_springiness_pct": float("nan"),
                 "freshness_score": float("nan"),
                 "est_bake_age": "Waiting for first press",
@@ -1043,10 +1143,19 @@ class ColumnCarvingBreadMap:
             counts[c.state] = counts.get(c.state, 0) + 1
         n_exp = len(explored)
 
+        mean_confidence_pct = float(100.0 * np.mean([c.confidence for c in self.columns])) if total > 0 else 0.0
+        loaf_certified = bool(
+            (mean_confidence_pct >= 72.0)
+            or (self.grasp_count >= 3 and mean_confidence_pct >= 50.0)
+        )
+
         comps = np.array([c.compliance_mm2_per_n for c in explored], dtype=float)
         spatial_cv = float(np.nanstd(comps) / np.nanmean(comps)) if np.nanmean(comps) > 1.0 else float("nan")
         mean_crackle = float(np.nanmean([c.crackle_drops for c in explored]))
         mean_comp = float(np.nanmean(comps))
+        shears = [f.shear_ratio_mu for f in self.touch_history if math.isfinite(f.shear_ratio_mu)]
+        mean_shear_mu = float(np.mean(shears)) if shears else float("nan")
+        crust_surface = str(classify_crust_shear(mean_shear_mu)["label"])
 
         def _zone_text(state_name: str) -> str:
             xs = [c.x_mm for c in explored if c.state == state_name]
@@ -1122,6 +1231,8 @@ class ColumnCarvingBreadMap:
 
         return {
             "coverage_pct": coverage_pct,
+            "mean_confidence_pct": mean_confidence_pct,
+            "loaf_certified": loaf_certified,
             "explored_cols": n_exp,
             "total_cols": total,
             "grasp_count": self.grasp_count,
@@ -1143,14 +1254,61 @@ class ColumnCarvingBreadMap:
             "mean_crackle": mean_crackle,
             "mean_compliance": mean_comp,
             "mean_springback_pct": mean_springback,
+            "mean_shear_mu": mean_shear_mu,
+            "crust_surface": crust_surface,
             "tpa_springiness_pct": self.tpa_springiness_pct,
             "freshness_score": freshness_score,
             "est_bake_age": est_bake_age,
         }
 
+    def next_uncertain_target_uv(self) -> Optional[Tuple[str, float, float, float]]:
+        """Return the highest-uncertainty interior bread spot ``(zone_name, u, v, uncertainty_pct)``.
+
+        Inspired by Touch-GS (arXiv:2403.09875): guides the operator directly to the least-known
+        crumb region farthest from prior touches so an entire loaf certifies in 3 touches (~4 s).
+        """
+        if not self.columns:
+            return None
+        mean_conf = float(np.mean([c.confidence for c in self.columns]))
+        if mean_conf >= 0.72 or (self.grasp_count >= 3 and mean_conf >= 0.50):
+            return None
+
+        probed_xy = [(c.x_mm, c.y_mm) for c in self.columns if c.updates > 0]
+        diag = max(math.hypot(self.length_mm, self.width_mm), 1.0)
+
+        best_col: Optional[VoxelColumn] = None
+        best_score = -1.0
+        half_w = max(self.width_mm * 0.5, 1.0)
+        for c in self.columns:
+            u = float(c.x_mm / max(self.length_mm, 1.0))
+            v = float(0.5 - c.y_mm / max(self.width_mm, 1.0))
+            # Prefer interior loaf body away from extreme edges
+            edge_dist = min(u, 1.0 - u, v, 1.0 - v)
+            interior_bonus = 0.28 if edge_dist >= 0.18 else (0.10 * edge_dist / 0.18)
+            crest_bonus = 0.08 * (1.0 - min(1.0, abs(c.y_mm) / half_w))
+            # Max-min spatial exploration bonus: jump farthest from existing touches!
+            if probed_xy:
+                min_d = min(math.hypot(c.x_mm - px, c.y_mm - py) for px, py in probed_xy)
+                far_bonus = 0.35 * min(1.0, min_d / (0.65 * diag))
+            else:
+                # Before first touch, guide to bread center
+                far_bonus = 0.20 * (1.0 - abs(u - 0.5))
+            score = (1.0 - c.confidence) + interior_bonus + crest_bonus + far_bonus
+            if score > best_score:
+                best_score = score
+                best_col = c
+
+        if best_col is None:
+            return None
+        u_c = float(np.clip(best_col.x_mm / max(self.length_mm, 1.0), 0.14, 0.86))
+        v_c = float(np.clip(0.5 - best_col.y_mm / max(self.width_mm, 1.0), 0.18, 0.82))
+        zone = "LEFT" if u_c < 0.36 else ("RIGHT" if u_c > 0.64 else "CENTER")
+        uncert_pct = float(np.clip((1.0 - best_col.confidence) * 100.0, 0.0, 100.0))
+        return (zone, u_c, v_c, uncert_pct)
+
     def next_target_zones_uv(self) -> List[Tuple[str, float, float, bool]]:
         """Return 3 loaf inspection zones (`LEFT`, `CENTER`, `RIGHT`) in normalized bread-box (u, v) coords."""
-        zones = []
+        zones: List[Tuple[str, float, float, bool]] = []
         thirds = (("LEFT", 0.0, self.length_mm / 3.0), ("CENTER", self.length_mm / 3.0, 2.0 * self.length_mm / 3.0), ("RIGHT", 2.0 * self.length_mm / 3.0, self.length_mm + 1.0))
         for name, x_lo, x_hi in thirds:
             z_cols = [c for c in self.columns if x_lo <= c.x_mm < x_hi]
@@ -1166,13 +1324,14 @@ class ColumnCarvingBreadMap:
         self,
         *,
         live_contact: Optional[Tuple[float, float, float]] = None,
+        live_contacts: Optional[Sequence[Tuple[float, float, float]]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Build a solid, smooth, webcam-textured 3D Bread Digital Twin mesh for `rr.Mesh3D`.
 
         Args:
-            live_contact: Optional ``(cx_mm, cy_mm, live_fz_n)`` during active squeezing.
-                Deforms the 3D bread surface downward in real time with a Gaussian elastic dimple
-                and a glowing thermal pressure wave!
+            live_contact: Optional single ``(cx_mm, cy_mm, live_fz_n)`` during active squeezing.
+            live_contacts: Optional sequence of ``(cx_mm, cy_mm, live_fz_n)`` for simultaneous
+                multi-finger (ArUco-tracked) live 91 Hz elastic indentation!
 
         Returns:
             ``(vertices (V, 3), triangles (T, 3), vertex_colors (V, 3) uint8)``
@@ -1183,6 +1342,12 @@ class ColumnCarvingBreadMap:
                 np.zeros((0, 3), dtype=np.uint32),
                 np.zeros((0, 3), dtype=np.uint8),
             )
+
+        contacts: List[Tuple[float, float, float]] = []
+        if live_contacts:
+            contacts.extend(c for c in live_contacts if c[2] > 0.05)
+        elif live_contact is not None and live_contact[2] > 0.05:
+            contacts.append(live_contact)
 
         n = len(self.columns)
         idx_map: Dict[Tuple[int, int], int] = {}
@@ -1200,16 +1365,17 @@ class ColumnCarvingBreadMap:
             h = float(c.carved_height_mm)
             heat = 0.0
 
-            # Real-time 91 Hz elastic indentation under active fingertip force!
-            if live_contact is not None:
-                lx, ly, lfz = live_contact
-                if lfz > 0.05:
+            # Real-time 91 Hz elastic indentation under 1 or more active fingertips!
+            if contacts:
+                squish_tot = 0.0
+                for lx, ly, lfz in contacts:
                     d2 = (c.x_mm - lx) ** 2 + (c.y_mm - ly) ** 2
                     if d2 <= (rad * 2.2) ** 2:
                         g = math.exp(-d2 * inv_2sig2)
-                        squish_frac = min(0.42, 0.14 * lfz) * g
-                        h = max(4.0, h * (1.0 - squish_frac))
-                        heat = float(np.clip(g * min(1.0, lfz / 1.8), 0.0, 1.0))
+                        squish_tot += min(0.42, 0.14 * lfz) * g
+                        heat = max(heat, float(np.clip(g * min(1.0, lfz / 1.8), 0.0, 1.0)))
+                if squish_tot > 0.0:
+                    h = max(4.0, h * (1.0 - min(0.50, squish_tot)))
 
             verts[i] = (c.x_mm, c.y_mm, h)
             verts[n + i] = (c.x_mm, c.y_mm, 0.0)
@@ -1223,12 +1389,18 @@ class ColumnCarvingBreadMap:
                 shade = 0.78 + 0.22 * min(1.0, h / h_ref)
                 r, g_c, b = base_r * shade, base_g * shade, base_b * shade
 
-            # Blend tactile QA heatmap cleanly over the real bread texture on inspected zones!
+            # Blend tactile QA heatmap smoothly via GPIS confidence over real bread texture!
             if c.state != "unexplored":
                 qr, qg, qb = STATE_COLORS.get(c.state, STATE_COLORS["unexplored"])
                 r = 0.38 * r + 0.62 * qr
                 g_c = 0.38 * g_c + 0.62 * qg
                 b = 0.38 * b + 0.62 * qb
+            elif c.inferred_state != "unexplored" and c.confidence >= 0.14:
+                qr, qg, qb = STATE_COLORS.get(c.inferred_state, STATE_COLORS["unexplored"])
+                alpha = float(np.clip(0.50 * c.confidence, 0.0, 0.50))
+                r = (1.0 - alpha) * r + alpha * qr
+                g_c = (1.0 - alpha) * g_c + alpha * qg
+                b = (1.0 - alpha) * b + alpha * qb
 
             # Glowing thermal contact wave while actively pressing!
             if heat > 0.04:

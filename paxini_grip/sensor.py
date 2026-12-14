@@ -159,19 +159,33 @@ def quiesce_high_speed_board(
     board,
     *,
     attempts: int = 4,
-    quiet_s: float = 0.06,
+    quiet_s: float = 0.08,
+    force_disable: bool = False,
 ) -> bool:
     """Stop lingering GEN4 auto-push traffic and confirm the serial RX buffer is idle.
 
-    With 4 fingertips (340 taxels) streaming at ~80-91 Hz (~100 KB/s), a prior
-    interrupted session leaves continuous auto-push frames in the USB CDC-ACM
-    buffer. Sending ``disable_auto_push()`` once without verifying silence lets
-    subsequent ``read_until_head`` register reads time out waiting for an idle gap.
+    Checks whether the serial bus is already silent before sending
+    ``disable_auto_push()``, avoiding stray ``0x10`` write-ACK frames on a freshly
+    plugged board. When auto-push is active (~100 KB/s with 4 fingertips),
+    sends ``disable_auto_push()`` and drains the RX buffer until ``in_waiting == 0``.
     """
     disable = getattr(board, "disable_auto_push", None)
     transport = getattr(board, "transport", None)
     if not callable(disable) and transport is None:
         return True
+
+    if transport is not None and not force_disable:
+        try:
+            transport.reset_input()
+        except Exception:
+            pass
+        if quiet_s > 0:
+            time.sleep(min(quiet_s, 0.04))
+        try:
+            if int(transport.ser.in_waiting) == 0:
+                return True
+        except Exception:
+            return True
 
     for _ in range(max(1, attempts)):
         if callable(disable):
@@ -181,12 +195,14 @@ def quiesce_high_speed_board(
                 pass
         if transport is None:
             return True
+        if quiet_s > 0:
+            time.sleep(quiet_s)
         try:
             transport.reset_input()
         except Exception:
             pass
         if quiet_s > 0:
-            time.sleep(quiet_s)
+            time.sleep(min(quiet_s, 0.05))
         try:
             waiting = int(transport.ser.in_waiting)
         except Exception:
@@ -208,8 +224,9 @@ def board_call_with_retry(
     quiet_s: float = 0.08,
     **kwargs,
 ):
-    """Execute a High-Speed board register call, re-quiescing auto-push on timeout."""
+    """Execute a High-Speed board register call, draining stale ACKs or auto-push on error."""
     last_exc: Optional[BaseException] = None
+    transport = getattr(board, "transport", None)
     for attempt in range(max(1, retries)):
         try:
             return fn(*args, **kwargs)
@@ -217,7 +234,15 @@ def board_call_with_retry(
             last_exc = exc
             if attempt + 1 >= max(1, retries):
                 raise
-            quiesce_high_speed_board(board, attempts=3, quiet_s=quiet_s)
+            # A stale 0x10 write-ACK (FrameError) only needs an RX flush, not another 0x10 write.
+            if "func code 0x10" in str(exc) and transport is not None:
+                try:
+                    time.sleep(0.05)
+                    transport.reset_input()
+                except Exception:
+                    pass
+            else:
+                quiesce_high_speed_board(board, attempts=3, quiet_s=quiet_s, force_disable=True)
     raise last_exc  # pragma: no cover
 
 

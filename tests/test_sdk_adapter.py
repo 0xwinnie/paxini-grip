@@ -225,6 +225,9 @@ def test_quiesce_and_board_worker_recover_from_active_auto_push(monkeypatch):
             self.disable_calls += 1
 
         def read_version(self):
+            self.ver_calls = getattr(self, "ver_calls", 0) + 1
+            if self.ver_calls == 1:
+                raise RuntimeError("unexpected response func code 0x10 (wanted read)")
             return "ADAPTER_FW02.40"
 
         def read_auto_push_config(self):
@@ -250,13 +253,16 @@ def test_quiesce_and_board_worker_recover_from_active_auto_push(monkeypatch):
 
     board = BusyFourFingerBoard("FAKE")
     assert quiesce_high_speed_board(board, attempts=4, quiet_s=0.0) is True
-    assert board.disable_calls == 3
+    assert board.disable_calls == 2
     assert board.transport.resets >= 3
 
+    dis_before = board.disable_calls
     fw, cfg = read_high_speed_board_info(board, calibrate=True)
     assert fw == "ADAPTER_FW02.40"
     assert cfg.active_modules == four_ids
+    assert board.ver_calls == 2
     assert board.cfg_calls == 2
+    assert board.disable_calls == dis_before + 1  # 0x10 flush did NOT resend disable_auto_push
     assert board.calibrated is True
 
     import paxini_sdk

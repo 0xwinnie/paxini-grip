@@ -52,6 +52,13 @@ _CATEGORY_DEFAULTS: Dict[str, Dict[str, object]] = {
         "crackle": 1.5,
         "yuan_5": [44.0, 41.0, 38.0, 35.0, 32.0],
     },
+    "fresh_dough": {
+        "bread_type": "Fresh Dough",
+        "compliance": 78.0,
+        "springback": 72.0,
+        "crackle": 0.0,
+        "yuan_5": [105.0, 95.0, 86.0, 80.0, 74.0],
+    },
 }
 
 
@@ -60,6 +67,8 @@ def normalize_bread_category(name: Optional[str]) -> str:
     raw = (name or "").strip().lower()
     if not raw:
         return "artisan_bread"
+    if any(k in raw for k in ("dough", "unbaked", "proofed", "batter")):
+        return "fresh_dough"
     if any(k in raw for k in ("croissant", "pastry", "horn", "danish", "flaky")):
         return "croissant"
     if any(k in raw for k in ("baguette", "banh mi", "bánh mì", "ciabatta", "crusty")):

@@ -69,6 +69,7 @@ from .vision_vlm import (
     BreadVisionDetection,
     DEFAULT_GEMINI_MODEL,
     WebcamVisionWorker,
+    build_aruco_finger_map,
     load_gemini_api_key,
     load_gemini_model,
     locate_touch_in_roi,
@@ -1212,6 +1213,8 @@ def run_mapper(
             normals_by_name[name] = compute_dome_normals(coords)
             print(f"  - {name}: {n_pts_by_name[name]} pts -> {label}")
 
+        all_names = [n for n, _ in finger_specs]
+        aruco_map = build_aruco_finger_map(all_names)
         if camera_index is not None:
             resolved_model = vlm_model or load_gemini_model(DEFAULT_GEMINI_MODEL)
             api_key = load_gemini_api_key()
@@ -1220,11 +1223,12 @@ def run_mapper(
                 api_key=api_key,
                 model=resolved_model,
                 vlm_interval_s=vlm_interval_s,
+                aruco_finger_map=aruco_map,
             ).open()
             vlm_status = f"Gemini ({resolved_model})" if api_key else "Local OpenCV (paste GEMINI_API_KEY in .env to enable Gemini VLM)"
             print(f"Webcam #{camera_index} active -> Vision detector: {vlm_status}")
+            print(f"ArUco ID map: {aruco_map}")
 
-        all_names = [n for n, _ in finger_specs]
         profiles = load_profiles(profiles_path)
         golden_lib = load_golden_library(DEFAULT_GOLDEN_LIBRARY_PATH, legacy_path=golden_path)
         golden_ref = load_golden_reference(golden_path)
@@ -1537,8 +1541,9 @@ def run_mapper(
                     pts = dist.get(raw_mod, [])
                     n_hot = sum(1 for p in pts if p[2] >= threshold_lsb)
 
-                    # Require real multi-taxel normal force (prevents 1-taxel wire-flex phantom touches!)
-                    is_active = (fz >= threshold_n) and (n_hot >= 3 or fz >= max(0.55, threshold_n * 1.6))
+                    # Require real multi-taxel dome contact (n_hot >= 2) so side-housing / glove-flex
+                    # cable tension (0/85 active taxels) NEVER creates phantom area=0 mm² stale grasps!
+                    is_active = (fz >= threshold_n) and (n_hot >= 2)
                     if is_active:
                         currently_active.append(name)
 

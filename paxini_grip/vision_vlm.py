@@ -39,18 +39,19 @@ _FALLBACK_GEMINI_MODELS = ("gemini-flash-lite-latest", "gemini-3.1-flash-lite", 
 _GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 _BREAD_PROMPT = (
-    "Locate the bread/pastry piece in this live bakery QA camera frame. "
-    "box_2d MUST tightly enclose the ENTIRE visible bread loaf/pastry from edge to edge (do not cut off corners or bottom), "
+    "Locate the bread, pastry, or raw/fresh/proofed bread dough piece in this live bakery QA camera frame. "
+    "Treat raw unbaked dough balls/loaves as valid bread (`has_bread: true`, `bread_type: \"Fresh Dough\"`). "
+    "box_2d MUST tightly enclose the ENTIRE visible bread/dough from edge to edge (do not cut off corners or bottom), "
     "while excluding fingers, hands, cast shadows, clothing, and desk background. "
     "Return ONLY valid JSON with these exact keys:\n"
     "{\n"
     '  "has_bread": true or false,\n'
-    '  "bread_type": "short specific name e.g. Crusty Baguette, Baguette Slice, Soft Roll, Croissant, Sourdough, or None",\n'
+    '  "bread_type": "short specific name e.g. Fresh Dough, Crusty Baguette, Baguette Slice, Soft Roll, Croissant, Sourdough, or None",\n'
     '  "shape": "elongated" or "round" or "slice" or "crescent" or "rectangular",\n'
     '  "est_size_mm": [length_mm, width_mm, height_mm] estimated real size in mm,\n'
     '  "confidence": 0.0 to 1.0,\n'
     '  "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 integer coordinates (or [0,0,0,0] if no bread),\n'
-    '  "visual_quality": "brief 5-10 word visual assessment of crust color/shape",\n'
+    '  "visual_quality": "brief 5-10 word visual assessment of crust/dough surface color and shape",\n'
     '  "visual_ok": true or false\n'
     "}"
 )
@@ -809,6 +810,36 @@ DEFAULT_ARUCO_FINGER_MAP: Dict[int, str] = {
     2: "B2-Ring-Tip",
     3: "B2-Little-Tip",
 }
+
+
+def build_aruco_finger_map(finger_names: Optional[List[str]] = None) -> Dict[int, str]:
+    """Build an ArUco ID -> active fingertip name map matching the connected 2- or 4-finger glove.
+
+    Always preserves ``0 -> Ring-Tip`` and ``1 -> Little-Tip`` when present, and binds ``2`` and ``3``
+    to the remaining connected fingers (e.g., ``Index-Tip`` & ``Thumb-Tip`` on a 4-finger single-board
+    glove, or ``B2-Ring-Tip`` & ``B2-Little-Tip`` on a dual-board setup).
+    """
+    if not finger_names:
+        return dict(DEFAULT_ARUCO_FINGER_MAP)
+    names = list(finger_names)
+    mapping: Dict[int, str] = {}
+    used = set()
+    # Keep established ID 0 / ID 1 bindings for Ring-Tip & Little-Tip
+    for mid, preferred in ((0, "Ring-Tip"), (1, "Little-Tip")):
+        if preferred in names:
+            mapping[mid] = preferred
+            used.add(preferred)
+    # Prefer Index-Tip on ID 2 and Thumb-Tip on ID 3 for 4-finger single-board glove
+    remaining = [n for n in names if n not in used]
+    preferred_extra = ["Index-Tip", "Thumb-Tip", "Middle-Tip", "B2-Ring-Tip", "B2-Little-Tip"]
+    ordered_rem = [n for n in preferred_extra if n in remaining] + [n for n in remaining if n not in preferred_extra]
+    next_id = 0
+    for fn in ordered_rem:
+        while next_id in mapping:
+            next_id += 1
+        mapping[next_id] = fn
+        next_id += 1
+    return mapping
 _ARUCO_DETECTOR_CACHE = None
 
 
@@ -913,6 +944,7 @@ class WebcamVisionWorker:
         width: int = 1280,
         height: int = 720,
         aruco_hold_s: float = 0.45,
+        aruco_finger_map: Optional[Dict[int, str]] = None,
     ):
         self.camera_index = camera_index
         self.api_key = api_key if api_key is not None else load_gemini_api_key()
@@ -921,6 +953,7 @@ class WebcamVisionWorker:
         self.width = width
         self.height = height
         self.aruco_hold_s = aruco_hold_s
+        self.aruco_finger_map = aruco_finger_map
 
         self._cap = None
         self._lock = threading.Lock()
@@ -1164,7 +1197,9 @@ class WebcamVisionWorker:
                 )
 
             # Fast (<2 ms) 30 fps ArUco fingertip pose detection + 0.45 s sticky hold against press blur
-            aruco_now = detect_aruco_fingertips(frame, live_bbox_for_aruco)
+            aruco_now = detect_aruco_fingertips(
+                frame, live_bbox_for_aruco, finger_id_map=self.aruco_finger_map
+            )
             with self._lock:
                 for fn, val in aruco_now.items():
                     self._aruco_tips[fn] = val

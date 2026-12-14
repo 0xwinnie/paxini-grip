@@ -450,3 +450,11 @@ def test_grabcut_tight_snap_bbox_and_contour_extraction():
     assert contour_uv is not None and len(contour_uv) >= 5
     assert contour_uv[0] == contour_uv[-1]  # closed polygon
     assert all(0.0 <= u <= 1.0 and 0.0 <= v <= 1.0 for u, v in contour_uv)
+
+    # Fresh dough category + 4-finger single-board ArUco mapping
+    from paxini_grip.vision_vlm import build_aruco_finger_map
+
+    assert normalize_bread_category("Fresh Dough") == "fresh_dough"
+    assert normalize_bread_category("Proofed Sourdough Dough Ball") == "fresh_dough"
+    amap = build_aruco_finger_map(["Thumb-Tip", "Index-Tip", "Ring-Tip", "Little-Tip"])
+    assert amap == {0: "Ring-Tip", 1: "Little-Tip", 2: "Index-Tip", 3: "Thumb-Tip"}

@@ -626,15 +626,20 @@ def extract_finger_touch_features(
         std_compliance = compliance
         std_kpa = peak_kpa
 
-    early_thr_lo = max(0.15, 0.08 * peak_fz)
-    early_thr_hi = max(0.35, 0.35 * peak_fz)
+    # Cap early loading window at 1.25 N (matching Yuan Stage-1 initial contact) so a firm 5-6 N
+    # squeeze into soft dough doesn't dilute initial yield with high-force table-bottoming frames.
+    early_thr_lo = min(0.45, max(0.15, 0.08 * peak_fz))
+    early_thr_hi = min(1.25, max(0.35, 0.25 * peak_fz))
     early_win = (fz_l >= early_thr_lo) & (fz_l <= early_thr_hi) & (area_l > 0.0)
     if np.any(early_win):
         early_compliance = float(np.nanmedian(area_l[early_win] / np.maximum(fz_l[early_win], 0.15)))
-    elif len(fz_l) >= 1 and area_l[0] > 0.0:
-        early_compliance = float(area_l[0] / max(float(fz_l[0]), 0.15))
     else:
-        early_compliance = float("nan")
+        n_early = max(1, min(len(fz_l), int(math.ceil(0.20 * len(fz_l)))))
+        valid_e = area_l[:n_early] > 0.0
+        if np.any(valid_e):
+            early_compliance = float(np.nanmedian(area_l[:n_early][valid_e] / np.maximum(fz_l[:n_early][valid_e], 0.15)))
+        else:
+            early_compliance = float("nan")
 
     # Strictly loading-phase (0..peak_idx) crust micro-fracture drop count with relative threshold
     # so 0.2 N hand tremor on a 10 N finger squeeze doesn't count as 15 crust fractures!
@@ -747,9 +752,9 @@ def classify_column_state(feat: FingerTouchFeatures, *, is_dough: bool = False) 
     # soft fresh dough even bottomed out at 4.5 N stays below 1,000 kPa).
     if feat.peak_kpa >= 1200.0:
         return "stale_hard"
-    # Yuan Stage-1 initial loading compliance: rock-hard stale bread refuses to conform from frame 1
-    # (2–26.5 mm²/N vs 76–260 mm²/N on fresh dough & fresh bread).
-    if math.isfinite(early_comp) and early_comp < 32.0:
+    # Yuan Stage-1 initial loading compliance: genuinely rigid/stale crust refuses to conform
+    # even at light initial load (< 26 mm²/N vs 38–120 mm²/N on rested dough & fresh bread).
+    if math.isfinite(early_comp) and early_comp < 26.0:
         return "stale_hard"
     # Standardized AACC 0.6–2.5 N softness check (or peak compliance when std_compliance unavailable).
     if eff_comp < 15.0 or (math.isfinite(eff_kpa) and eff_kpa >= 550.0 and eff_comp < 20.0):

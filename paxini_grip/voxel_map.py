@@ -111,6 +111,9 @@ class FingerTouchFeatures:
     mean_fx_n: float = 0.0
     mean_fy_n: float = 0.0
     springback_pct: float = float("nan")
+    std_compliance_mm2_per_n: float = float("nan")   # AACC standardized 0.6-2.5 N loading-window compliance
+    std_kpa: float = float("nan")                    # Standardized 0.6-2.5 N loading-window peak kPa
+    early_compliance_mm2_per_n: float = float("nan") # Yuan Stage-1 initial loading compliance (0-35% ramp)
 
     def to_dict(self) -> Dict[str, float]:
         return {
@@ -118,6 +121,9 @@ class FingerTouchFeatures:
             "peak_kpa": self.peak_kpa,
             "contact_area_mm2": self.contact_area_mm2,
             "compliance_mm2_per_n": self.compliance_mm2_per_n,
+            "std_compliance_mm2_per_n": self.std_compliance_mm2_per_n,
+            "std_kpa": self.std_kpa,
+            "early_compliance_mm2_per_n": self.early_compliance_mm2_per_n,
             "crackle_drops": self.crackle_drops,
             "shear_ratio_mu": self.shear_ratio_mu,
             "relax_pct": self.relax_pct,
@@ -606,6 +612,30 @@ def extract_finger_touch_features(
     compliance = peak_area / max(peak_fz, 0.15)
     shear_mu = peak_shear / max(peak_fz, 0.15)
 
+    # Force-invariant AACC standardized-load softness (0.6-2.5 N loading window) + Yuan Stage-1
+    # initial loading compliance: eliminates peak-force dome saturation when pressing soft dough/bread
+    # firmly (e.g. 4-4.5 N bottoming out onto the table) while preserving rock-hard stale rejection.
+    fz_l = fz[: peak_idx + 1]
+    area_l = area[: peak_idx + 1]
+    kpa_l = kpa[: peak_idx + 1]
+    std_win = (fz_l >= 0.60) & (fz_l <= 2.50) & (area_l > 0.0)
+    if np.any(std_win):
+        std_compliance = float(np.nanmedian(area_l[std_win] / np.maximum(fz_l[std_win], 0.15)))
+        std_kpa = float(np.nanmedian(kpa_l[std_win]))
+    else:
+        std_compliance = compliance
+        std_kpa = peak_kpa
+
+    early_thr_lo = max(0.15, 0.08 * peak_fz)
+    early_thr_hi = max(0.35, 0.35 * peak_fz)
+    early_win = (fz_l >= early_thr_lo) & (fz_l <= early_thr_hi) & (area_l > 0.0)
+    if np.any(early_win):
+        early_compliance = float(np.nanmedian(area_l[early_win] / np.maximum(fz_l[early_win], 0.15)))
+    elif len(fz_l) >= 1 and area_l[0] > 0.0:
+        early_compliance = float(area_l[0] / max(float(fz_l[0]), 0.15))
+    else:
+        early_compliance = float("nan")
+
     # Strictly loading-phase (0..peak_idx) crust micro-fracture drop count with relative threshold
     # so 0.2 N hand tremor on a 10 N finger squeeze doesn't count as 15 crust fractures!
     thr = crackle_thr_n if crackle_thr_n is not None else max(0.30, 0.06 * peak_fz)
@@ -679,38 +709,54 @@ def extract_finger_touch_features(
         mean_fx_n=float(np.nanmean(fx)),
         mean_fy_n=float(np.nanmean(fy)),
         springback_pct=springback_pct,
+        std_compliance_mm2_per_n=std_compliance,
+        std_kpa=std_kpa,
+        early_compliance_mm2_per_n=early_compliance,
     )
 
 
-def classify_column_state(feat: FingerTouchFeatures) -> str:
-    """Bakery Functional Test (Press/Pinch & Bounce-Back) texture classification.
+def classify_column_state(feat: FingerTouchFeatures, *, is_dough: bool = False) -> str:
+    """Force-invariant Bakery & Dough Functional Test (Press/Pinch & Bounce-Back) classification.
 
-    - Good Fresh Bread: yields smoothly under press AND bounces back elastically (>= 48%).
-    - Gummy / Underbaked: collapses plastically (poor bounce-back < 48% or heavy creep >= 28%).
-    - Stale / Hard: refuses to compress (< 22 mm²/N) with zero crisp crust crackle.
-    - Hollow / Void: uneven 85-taxel drop-out (taxel_cv >= 1.15) or collapse under light load.
+    Uses AACC standardized-load compliance (``0.6–2.5 N`` loading window) + Yuan Stage-1 initial
+    loading yield + viscoelastic bounce-back so pressing soft fresh dough firmly (4–4.5 N) never
+    aliases as stale/hard while 2-day-old rock-hard stale bread still rejects 100%.
     """
     sb = feat.springback_pct
     if math.isnan(sb) and not math.isnan(feat.hysteresis_pct):
         sb = float(np.clip(100.0 - feat.hysteresis_pct, 0.0, 100.0))
 
+    eff_comp = (
+        feat.std_compliance_mm2_per_n
+        if math.isfinite(feat.std_compliance_mm2_per_n)
+        else feat.compliance_mm2_per_n
+    )
+    eff_kpa = feat.std_kpa if math.isfinite(feat.std_kpa) else feat.peak_kpa
+    early_comp = feat.early_compliance_mm2_per_n
+
     if not math.isnan(feat.taxel_cv) and feat.taxel_cv >= 1.15:
         return "hollow_void"
-    if feat.compliance_mm2_per_n >= 145.0 and feat.peak_fz_n < 1.1:
+    if eff_comp >= 145.0 and feat.peak_fz_n < 1.1:
         return "hollow_void"
     if (
         (not math.isnan(feat.relax_pct) and feat.relax_pct >= 28.0)
-        or (not math.isnan(sb) and sb < 48.0 and feat.crackle_drops < 1.0)
+        or (not math.isnan(sb) and sb < 48.0 and feat.crackle_drops < 1.0 and feat.peak_kpa < 1200.0)
     ):
         return "underbaked_gummy"
-    # Rock-hard / stale crust: refuses to conform to the 85-taxel dome (< 12 mm²/N) or creates
-    # extreme localized point-contact pressure (>= 750 kPa). Check unconditionally BEFORE crackle
-    # so hand tremor on a 10–23 N rock-hard squeeze NEVER gets misclassified as fresh_crispy!
-    if feat.compliance_mm2_per_n < 12.0 or feat.peak_kpa >= 750.0:
+    # Extreme point-contact pressure (2-day-old rock-hard bread reads 1,680–6,820 kPa;
+    # soft fresh dough even bottomed out at 4.5 N stays below 1,000 kPa).
+    if feat.peak_kpa >= 1200.0:
         return "stale_hard"
-    if feat.crackle_drops < 1.0 and feat.compliance_mm2_per_n < 16.0 and feat.peak_fz_n >= 2.2:
+    # Yuan Stage-1 initial loading compliance: rock-hard stale bread refuses to conform from frame 1
+    # (2–26.5 mm²/N vs 76–260 mm²/N on fresh dough & fresh bread).
+    if math.isfinite(early_comp) and early_comp < 32.0:
         return "stale_hard"
-    if feat.crackle_drops >= 1.0:
+    # Standardized AACC 0.6–2.5 N softness check (or peak compliance when std_compliance unavailable).
+    if eff_comp < 15.0 or (math.isfinite(eff_kpa) and eff_kpa >= 550.0 and eff_comp < 20.0):
+        return "stale_hard"
+    if feat.crackle_drops < 1.0 and eff_comp < 18.0 and feat.peak_fz_n >= 2.2:
+        return "stale_hard"
+    if feat.crackle_drops >= 1.0 and not is_dough:
         return "fresh_crispy"
     return "fresh_soft"
 
@@ -788,6 +834,7 @@ class ColumnCarvingBreadMap:
     last_gate: Optional[BreadGateResult] = field(default=None, init=False)
     shape_kind: str = field(default="elongated", init=False)
     shape_from_vision: bool = field(default=False, init=False)
+    product_label: str = field(default="", init=False)
     unexplored_rgb: Tuple[int, int, int] = field(default=(82, 74, 66), init=False)
     tpa_springiness_pct: float = field(default=float("nan"), init=False)
     _last_bite: Optional[Tuple[float, float, float, float, float]] = field(default=None, init=False)
@@ -956,8 +1003,14 @@ class ColumnCarvingBreadMap:
         return len(self.columns)
 
     def _carve_patch(self, cx_mm: float, cy_mm: float, feat: FingerTouchFeatures) -> int:
-        state = classify_column_state(feat)
-        indent_frac = float(np.clip(feat.compliance_mm2_per_n / 180.0, 0.05, 0.58))
+        is_dough = "dough" in self.product_label.lower()
+        state = classify_column_state(feat, is_dough=is_dough)
+        eff_comp = (
+            feat.std_compliance_mm2_per_n
+            if math.isfinite(feat.std_compliance_mm2_per_n)
+            else feat.compliance_mm2_per_n
+        )
+        indent_frac = float(np.clip(eff_comp / 180.0, 0.05, 0.58))
         if state == "hollow_void":
             indent_frac = max(indent_frac, 0.52)
         elif state == "stale_hard":
@@ -981,10 +1034,10 @@ class ColumnCarvingBreadMap:
                 col.confidence = 1.0
                 col.inferred_state = state
                 col.inferred_weight += 1.0
-                col.inferred_compliance = feat.compliance_mm2_per_n
+                col.inferred_compliance = eff_comp
                 col.peak_fz_n = feat.peak_fz_n
                 col.peak_kpa = feat.peak_kpa
-                col.compliance_mm2_per_n = feat.compliance_mm2_per_n
+                col.compliance_mm2_per_n = eff_comp
                 col.crackle_drops = feat.crackle_drops
                 col.shear_ratio_mu = feat.shear_ratio_mu
                 col.taxel_cv = feat.taxel_cv
@@ -996,12 +1049,12 @@ class ColumnCarvingBreadMap:
                     col.confidence = max(col.confidence, min(0.92, w))
                     if col.updates == 0:
                         if col.inferred_weight <= 1e-6 or not math.isfinite(col.inferred_compliance):
-                            col.inferred_compliance = feat.compliance_mm2_per_n
+                            col.inferred_compliance = eff_comp
                             col.inferred_state = state
                         else:
                             tot_w = col.inferred_weight + w
                             col.inferred_compliance = (
-                                col.inferred_compliance * col.inferred_weight + feat.compliance_mm2_per_n * w
+                                col.inferred_compliance * col.inferred_weight + eff_comp * w
                             ) / tot_w
                             if w >= col.inferred_weight * 0.55:
                                 col.inferred_state = state
@@ -1250,32 +1303,53 @@ class ColumnCarvingBreadMap:
         void_frac = counts.get("hollow_void", 0) / n_exp
         gummy_frac = counts.get("underbaked_gummy", 0) / n_exp
         stale_frac = counts.get("stale_hard", 0) / n_exp
+        is_dough = "dough" in self.product_label.lower()
 
         if void_frac >= 0.22:
             qa_code = "WARN"
-            qa_label = "WARN — Internal Hollow / Uneven Crumb"
             defect_zone = _zone_text("hollow_void")
-            qa_action = f"Check proofer/mixer — localized softness/void at {defect_zone}"
+            if is_dough:
+                qa_label = "WARN — Uneven Proofing / Gas Pocket"
+                qa_action = f"Inconsistent dough density at {defect_zone} — check mixing / folding"
+            else:
+                qa_label = "WARN — Internal Hollow / Uneven Crumb"
+                qa_action = f"Check proofer/mixer — localized softness/void at {defect_zone}"
         elif stale_frac >= 0.25:
             qa_code = "REJECT"
-            qa_label = "REJECT — Stale / Hard Crust"
             defect_zone = _zone_text("stale_hard")
-            qa_action = f"Refused to compress — shelf-life risk at {defect_zone}"
+            if is_dough:
+                qa_label = "REJECT — Dense / Under-Proofed Dough"
+                qa_action = f"Dough too tight/stiff at {defect_zone} — extend bulk rest or check hydration"
+            else:
+                qa_label = "REJECT — Stale / Hard Crust"
+                qa_action = f"Refused to compress — shelf-life risk at {defect_zone}"
         elif gummy_frac >= 0.30:
             qa_code = "ALERT"
-            qa_label = "ALERT — Poor Bounce-Back / Gummy Crumb"
             defect_zone = _zone_text("underbaked_gummy")
-            qa_action = f"Crumb stayed squished — check bake time at {defect_zone}"
+            if is_dough:
+                qa_label = "ALERT — Over-Proofed / Weak Gluten"
+                qa_action = f"Poke stayed indented (low bounce-back) at {defect_zone} — bake immediately"
+            else:
+                qa_label = "ALERT — Poor Bounce-Back / Gummy Crumb"
+                qa_action = f"Crumb stayed squished — check bake time at {defect_zone}"
         elif not math.isnan(spatial_cv) and spatial_cv >= 0.58 and self.grasp_count >= 3:
             qa_code = "WARN"
-            qa_label = "WARN — Internal Hollow / Uneven Crumb"
             defect_zone = "Across loaf (high spatial variance)"
-            qa_action = f"Check proofer/mixer — localized softness/void at {defect_zone}"
+            if is_dough:
+                qa_label = "WARN — Uneven Proofing / Gas Pocket"
+                qa_action = f"Check mixing / fermentation — uneven dough softness ({defect_zone})"
+            else:
+                qa_label = "WARN — Internal Hollow / Uneven Crumb"
+                qa_action = f"Check proofer/mixer — localized softness/void at {defect_zone}"
         else:
             qa_code = "PASS"
-            qa_label = "PASS — Fresh Press & Bounce-Back"
             defect_zone = "None"
-            qa_action = "Release batch — uniform elastic spring-back verified"
+            if is_dough:
+                qa_label = "PASS — Optimal Proofed Dough (Elastic Spring-Back)"
+                qa_action = "Optimal gluten elasticity & bounce-back — ready to shape / bake"
+            else:
+                qa_label = "PASS — Fresh Press & Bounce-Back"
+                qa_action = "Release batch — uniform elastic spring-back verified"
 
         sbs = [
             (f.springback_pct if math.isfinite(f.springback_pct) else (100.0 - f.hysteresis_pct))
@@ -1307,7 +1381,16 @@ class ColumnCarvingBreadMap:
         elif qa_code == "WARN":
             freshness_score = min(freshness_score, 68.0)
 
-        if freshness_score >= 82.0:
+        if is_dough:
+            if freshness_score >= 80.0:
+                est_bake_age = "Active Proofing · Optimal Gluten Bounce (Ready to Bake)"
+            elif freshness_score >= 62.0:
+                est_bake_age = "Developing Dough · Continue Bulk Rest"
+            elif qa_code == "ALERT":
+                est_bake_age = "Over-Proofed · Weak Gluten Recovery"
+            else:
+                est_bake_age = "Under-Proofed / Tight Dough (Check Hydration)"
+        elif freshness_score >= 82.0:
             est_bake_age = "~1–6 h (Fresh Baked · Peak Shelf-Life)"
         elif freshness_score >= 66.0:
             est_bake_age = "~8–18 h (Day-Fresh · Retail Ready)"

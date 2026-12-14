@@ -1444,6 +1444,7 @@ def run_mapper(
                             # never overwrites the Batch Ledger row with a partial-view flicker!
                             if vmap.grasp_count == 0:
                                 last_bread_name = c_det.bread_type
+                            vmap.product_label = last_bread_name
                             # Pillar 1: auto-match category-locked Golden Fresh baseline to Gemini bread type!
                             golden_ref = golden_lib.match(last_bread_name)
                             # Morph textured 3D Digital Twin to this bread's real silhouette & size (with zero-jitter deadband)
@@ -1736,9 +1737,14 @@ def run_mapper(
                             )
                             sb_str = f"{sb_val:.0f}%" if math.isfinite(sb_val) else "—"
                             dur_ms = best_ft.contact_duration_s * 1000.0 if math.isfinite(best_ft.contact_duration_s) else 0.0
+                            eff_comp_val = (
+                                best_ft.std_compliance_mm2_per_n
+                                if math.isfinite(best_ft.std_compliance_mm2_per_n)
+                                else best_ft.compliance_mm2_per_n
+                            )
                             feat_summary = (
                                 f"Fz={best_ft.peak_fz_n:.2f}N | area={best_ft.contact_area_mm2:.0f}mm² | "
-                                f"comp={best_ft.compliance_mm2_per_n:.0f}mm²/N | bounce={sb_str} | "
+                                f"comp={eff_comp_val:.0f}mm²/N | bounce={sb_str} | "
                                 f"crackle={best_ft.crackle_drops:.0f} | relax={best_ft.relax_pct:.0f}% | "
                                 f"tcv={best_ft.taxel_cv:.2f} | dur={dur_ms:.0f}ms"
                             )
@@ -1805,16 +1811,19 @@ def run_mapper(
                                 )
                                 _log_bread_conf(rr, summary)
 
-                                col_state = classify_column_state(best_ft)
+                                col_state = classify_column_state(
+                                    best_ft,
+                                    is_dough=("dough" in last_bread_name.lower()),
+                                )
                                 # Anchor colored tactile QA pin in bread-relative coords so it tracks with the loaf!
                                 if summary["gate_is_bread"] and touch_uv_norm is not None:
                                     u_n, v_n = touch_uv_norm
                                     pin_rgb = STATE_COLORS.get(col_state, (46, 204, 113))
                                     short_state = {
                                         "fresh_crispy": "CRISPY",
-                                        "fresh_soft": "SOFT",
-                                        "stale_hard": "STALE",
-                                        "underbaked_gummy": "GUMMY",
+                                        "fresh_soft": "ELASTIC" if "dough" in last_bread_name.lower() else "SOFT",
+                                        "stale_hard": "DENSE" if "dough" in last_bread_name.lower() else "STALE",
+                                        "underbaked_gummy": "OVER-PROOF" if "dough" in last_bread_name.lower() else "GUMMY",
                                         "hollow_void": "HOLLOW",
                                     }.get(col_state, col_state.upper())
                                     pin_lbl = f"#{summary['grasp_count']} {short_state} {sb_str}"

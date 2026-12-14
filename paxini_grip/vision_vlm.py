@@ -777,17 +777,33 @@ def locate_touch_in_roi(
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
 
     n_px = int(np.count_nonzero(mask))
-    if n_px < max(16, int(0.0035 * rw * rh)):
-        return None
+    if n_px >= max(16, int(0.0035 * rw * rh)):
+        weights = gray.astype(float) * (mask > 0)
+        tot = float(weights.sum())
+        if tot > 1e-6:
+            yy, xx = np.indices(gray.shape, dtype=float)
+            cx_n = float(np.clip((xx * weights).sum() / tot / max(1, rw), 0.08, 0.92))
+            cy_n = float(np.clip((yy * weights).sum() / tot / max(1, rh), 0.08, 0.92))
+            return (x1 + cx_n * bw, y1 + cy_n * bh, cx_n, cy_n)
 
-    weights = gray.astype(float) * (mask > 0)
-    tot = float(weights.sum())
-    if tot <= 1e-6:
-        return None
-    yy, xx = np.indices(gray.shape, dtype=float)
-    cx_n = float(np.clip((xx * weights).sum() / tot / max(1, rw), 0.08, 0.92))
-    cy_n = float(np.clip((yy * weights).sum() / tot / max(1, rh), 0.08, 0.92))
-    return (x1 + cx_n * bw, y1 + cy_n * bh, cx_n, cy_n)
+    # Matte-black wearable glove fallback: if the operator's black glove was already hovering
+    # over bright dough/bread when ref_roi updated, frame-diff can be small even while the black
+    # glove visibly occludes the bright dough/bread inside the box.
+    live_gray = cv2.cvtColor(roi_live_b, cv2.COLOR_BGR2GRAY)
+    bright_bg = float(np.percentile(live_gray, 75))
+    if bright_bg >= 95.0:
+        dark_mask = (live_gray < 52).astype(np.uint8) * 255
+        dark_mask = cv2.morphologyEx(dark_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        dark_frac = float(np.count_nonzero(dark_mask)) / max(1.0, float(rw * rh))
+        if 0.035 <= dark_frac <= 0.80:
+            yy, xx = np.indices(live_gray.shape, dtype=float)
+            w_dark = (dark_mask > 0).astype(float)
+            tot_d = float(w_dark.sum())
+            if tot_d > 0.0:
+                cx_n = float(np.clip((xx * w_dark).sum() / tot_d / max(1, rw), 0.08, 0.92))
+                cy_n = float(np.clip((yy * w_dark).sum() / tot_d / max(1, rh), 0.08, 0.92))
+                return (x1 + cx_n * bw, y1 + cy_n * bh, cx_n, cy_n)
+    return None
 
 
 def locate_touch_in_bbox(
@@ -943,7 +959,7 @@ class WebcamVisionWorker:
         vlm_interval_s: float = 2.0,
         width: int = 1280,
         height: int = 720,
-        aruco_hold_s: float = 0.45,
+        aruco_hold_s: float = 1.0,
         aruco_finger_map: Optional[Dict[int, str]] = None,
     ):
         self.camera_index = camera_index

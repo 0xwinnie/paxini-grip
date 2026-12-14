@@ -458,3 +458,64 @@ def test_grabcut_tight_snap_bbox_and_contour_extraction():
     assert normalize_bread_category("Proofed Sourdough Dough Ball") == "fresh_dough"
     amap = build_aruco_finger_map(["Thumb-Tip", "Index-Tip", "Ring-Tip", "Little-Tip"])
     assert amap == {0: "Ring-Tip", 1: "Little-Tip", 2: "Index-Tip", 3: "Thumb-Tip"}
+
+
+def test_fresh_dough_force_invariant_proofing_qa_and_black_glove_contact():
+    """Firm 4.1-4.5 N presses on soft elastic Fresh Dough MUST PASS via AACC 0.6-2.5 N compliance,
+    while collapsed low-bounce dough triggers ALERT and matte-black glove is detected on bright dough.
+    """
+    from paxini_grip.vision_vlm import locate_touch_in_roi
+    from paxini_grip.voxel_map import classify_column_state, extract_finger_touch_features
+
+    # Synthetic 91 Hz curve matching real Fresh Dough ep_0004/ep_0005:
+    # yields softly at 0.8-2.4 N (area 65-90 mm², kPa 240-330), then bottoms out at 4.5 N (area 38 mm², kPa 816),
+    # and bounces back elastically on release.
+    samples = []
+    t = 0.0
+    load_pts = [
+        (0.4, 48.0, 120.0), (0.8, 65.0, 190.0), (1.2, 78.0, 240.0),
+        (1.6, 84.0, 260.0), (2.0, 80.0, 290.0), (2.4, 72.0, 340.0),
+        (3.2, 52.0, 560.0), (4.1, 40.0, 760.0), (4.5, 37.0, 816.0),
+    ]
+    unload_pts = list(reversed(load_pts[:-1]))
+    for fz, area, kpa in load_pts + unload_pts:
+        samples.append((0.6 * fz, 0.4 * fz, fz, area, kpa, 0.30, t, 1.4))
+        t += 0.04
+
+    ft = extract_finger_touch_features("Ring-Tip", samples)
+    assert ft is not None
+    assert abs(ft.peak_fz_n - 4.5) < 1e-6
+    assert ft.compliance_mm2_per_n < 12.0           # peak compliance collapsed on table bottom-out
+    assert ft.std_compliance_mm2_per_n >= 25.0      # AACC 0.6-2.5 N standardized compliance stays soft!
+    assert ft.early_compliance_mm2_per_n >= 60.0    # Yuan Stage-1 initial yield stays high!
+    assert classify_column_state(ft, is_dough=True) == "fresh_soft"
+
+    vmap = ColumnCarvingBreadMap(length_mm=180.0, width_mm=90.0, height_mm=50.0)
+    vmap.product_label = "Fresh Dough"
+    s = vmap.record_grasp([ft], all_finger_names=["Ring-Tip"], override_xy_mm=(90.0, 0.0), vision_confirmed_bread=True)
+    assert s["qa_code"] == "PASS"
+    assert "Optimal Proofed Dough" in str(s["qa_label"])
+    assert float(s["freshness_score"]) >= 85.0
+
+    # Over-proofed collapsed dough (soft, zero bounce-back) -> ALERT
+    over_proofed = FingerTouchFeatures(
+        "Ring-Tip", peak_fz_n=1.8, peak_kpa=240.0, contact_area_mm2=72.0,
+        compliance_mm2_per_n=40.0, crackle_drops=0.0, shear_ratio_mu=1.1,
+        taxel_cv=0.25, hysteresis_pct=68.0, springback_pct=32.0,
+        std_compliance_mm2_per_n=42.0, std_kpa=210.0, early_compliance_mm2_per_n=95.0,
+        contact_duration_s=0.8,
+    )
+    assert classify_column_state(over_proofed, is_dough=True) == "underbaked_gummy"
+    vmap2 = ColumnCarvingBreadMap(length_mm=180.0, width_mm=90.0, height_mm=50.0)
+    vmap2.product_label = "Fresh Dough"
+    s2 = vmap2.record_grasp([over_proofed], all_finger_names=["Ring-Tip"], override_xy_mm=(90.0, 0.0), vision_confirmed_bread=True)
+    assert s2["qa_code"] == "ALERT"
+    assert "Over-Proofed" in str(s2["qa_label"])
+
+    # Matte-black glove resting on pale bright dough (zero frame diff vs ref_roi) is STILL detected!
+    bright_dough = np.full((360, 480, 3), 210, dtype=np.uint8)
+    cv2.rectangle(bright_dough, (130, 120), (210, 220), (15, 15, 15), -1)  # black glove finger
+    ref_same = bright_dough[80:300, 80:400].copy()
+    loc = locate_touch_in_roi(bright_dough, (80, 80, 400, 300), ref_same)
+    assert loc is not None
+    assert 120 <= loc[0] <= 220 and 110 <= loc[1] <= 230

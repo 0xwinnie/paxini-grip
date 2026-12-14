@@ -155,6 +155,87 @@ class _ThreadedReader:
             self._thread = None
 
 
+def quiesce_high_speed_board(
+    board,
+    *,
+    attempts: int = 4,
+    quiet_s: float = 0.06,
+) -> bool:
+    """Stop lingering GEN4 auto-push traffic and confirm the serial RX buffer is idle.
+
+    With 4 fingertips (340 taxels) streaming at ~80-91 Hz (~100 KB/s), a prior
+    interrupted session leaves continuous auto-push frames in the USB CDC-ACM
+    buffer. Sending ``disable_auto_push()`` once without verifying silence lets
+    subsequent ``read_until_head`` register reads time out waiting for an idle gap.
+    """
+    disable = getattr(board, "disable_auto_push", None)
+    transport = getattr(board, "transport", None)
+    if not callable(disable) and transport is None:
+        return True
+
+    for _ in range(max(1, attempts)):
+        if callable(disable):
+            try:
+                disable()
+            except Exception:
+                pass
+        if transport is None:
+            return True
+        try:
+            transport.reset_input()
+        except Exception:
+            pass
+        if quiet_s > 0:
+            time.sleep(quiet_s)
+        try:
+            waiting = int(transport.ser.in_waiting)
+        except Exception:
+            return True
+        if waiting == 0:
+            return True
+        try:
+            transport.reset_input()
+        except Exception:
+            pass
+    return False
+
+
+def board_call_with_retry(
+    board,
+    fn,
+    *args,
+    retries: int = 3,
+    quiet_s: float = 0.08,
+    **kwargs,
+):
+    """Execute a High-Speed board register call, re-quiescing auto-push on timeout."""
+    last_exc: Optional[BaseException] = None
+    for attempt in range(max(1, retries)):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 >= max(1, retries):
+                raise
+            quiesce_high_speed_board(board, attempts=3, quiet_s=quiet_s)
+    raise last_exc  # pragma: no cover
+
+
+def read_high_speed_board_info(
+    board,
+    *,
+    calibrate: bool = False,
+    retries: int = 3,
+):
+    """Safely quiesce a High-Speed board and read ``(firmware, AutoPushConfig)``."""
+    quiesce_high_speed_board(board, attempts=4, quiet_s=0.06)
+    firmware = board_call_with_retry(board, board.read_version, retries=retries)
+    config = board_call_with_retry(board, board.read_auto_push_config, retries=retries)
+    if calibrate:
+        board_call_with_retry(board, board.calibrate, retries=retries)
+    return firmware, config
+
+
 class PaxiniSensorReader(_ThreadedReader):
     """Real Paxini fingertips through the High-Speed Communication Board.
 
@@ -181,27 +262,23 @@ class PaxiniSensorReader(_ThreadedReader):
         self.board = HighSpeedHandBoard(self.port, self.baud)
         self.board.open()
         try:
-            self.version = self.board.read_version()
+            self.version, self.config = read_high_speed_board_info(
+                self.board, calibrate=self.do_calibrate
+            )
+            active = [registers.MODULE_NAMES[m] for m in self.config.active_modules]
+            if self.req_modules:
+                missing = [m for m in self.req_modules if m not in active]
+                if missing:
+                    raise RuntimeError(f"modules {missing} not active; board reports {active}")
+                self.modules = list(self.req_modules)
+            else:
+                if not active:
+                    raise RuntimeError("High-Speed board reports no active modules (check sensor cables)")
+                self.modules = active[: self.n_sensors]
         except Exception:
-            # Recover if a prior interrupted run left the board in auto-push streaming mode
-            try:
-                self.board.disable_auto_push()
-            except Exception:
-                pass
-            self.version = self.board.read_version()
-        if self.do_calibrate:
-            self.board.calibrate()  # probe must be in free air
-        self.config = self.board.read_auto_push_config()
-        active = [registers.MODULE_NAMES[m] for m in self.config.active_modules]
-        if self.req_modules:
-            missing = [m for m in self.req_modules if m not in active]
-            if missing:
-                raise RuntimeError(f"modules {missing} not active; board reports {active}")
-            self.modules = list(self.req_modules)
-        else:
-            if not active:
-                raise RuntimeError("High-Speed board reports no active modules (check sensor cables)")
-            self.modules = active[: self.n_sensors]
+            self.board.close()
+            self.board = None
+            raise
         self._start_thread(self._run)
         return self
 
@@ -220,13 +297,16 @@ class PaxiniSensorReader(_ThreadedReader):
     def recalibrate(self):
         """Stop streaming, re-zero (probe in free air!), restart."""
         self._join()
-        self.board.calibrate()
+        quiesce_high_speed_board(self.board, attempts=2, quiet_s=0.05)
+        board_call_with_retry(self.board, self.board.calibrate, retries=3)
         self._start_thread(self._run)
 
     def close(self):
         self._join()
         if self.board:
+            quiesce_high_speed_board(self.board, attempts=2, quiet_s=0.04)
             self.board.close()
+            self.board = None
 
 
 class SerialConverterReader(_ThreadedReader):

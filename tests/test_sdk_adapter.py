@@ -173,3 +173,104 @@ def test_both_sdks_decode_the_same_bytes():
     for name in theirs_res:
         np.testing.assert_allclose(ours[name][0], theirs_res[name], atol=1e-6)
         np.testing.assert_allclose(ours[name][1], np.array(theirs_dist[name]), atol=1e-6)
+
+
+def test_quiesce_and_board_worker_recover_from_active_auto_push(monkeypatch):
+    """4-finger auto-push flood (~100 KB/s) is quiesced and retried cleanly."""
+    from paxini_sdk import registers
+    from paxini_sdk.boards.high_speed import AutoPushConfig
+
+    from paxini_grip.sensor import quiesce_high_speed_board, read_high_speed_board_info
+    from paxini_grip.tactile_mapper import _BoardWorker
+
+    class NoisySerial:
+        def __init__(self):
+            self.checks = 0
+
+        @property
+        def in_waiting(self):
+            self.checks += 1
+            return 98858 if self.checks < 3 else 0
+
+    class NoisyTransport:
+        def __init__(self):
+            self.ser = NoisySerial()
+            self.resets = 0
+
+        def reset_input(self):
+            self.resets += 1
+
+    four_names = ["Thumb-Tip", "Index-Tip", "Ring-Tip", "Little-Tip"]
+    four_ids = [registers.MODULE_NAMES.index(n) for n in four_names]
+    four_cfg = AutoPushConfig(
+        active_modules=four_ids,
+        has_resultant=True,
+        has_distributed=True,
+        point_counts={m: 85 for m in four_ids},
+    )
+
+    class BusyFourFingerBoard:
+        def __init__(self, port, baudrate=921600):
+            self.transport = NoisyTransport()
+            self.disable_calls = 0
+            self.cfg_calls = 0
+            self.calibrated = False
+            self.closed = False
+            self.stream_cfg_passed = None
+
+        def open(self):
+            return self
+
+        def disable_auto_push(self):
+            self.disable_calls += 1
+
+        def read_version(self):
+            return "ADAPTER_FW02.40"
+
+        def read_auto_push_config(self):
+            self.cfg_calls += 1
+            if self.cfg_calls == 1:
+                raise TimeoutError("frame head aa55 not found within 1.0s (buffered 98858 bytes)")
+            return four_cfg
+
+        def calibrate(self):
+            self.calibrated = True
+
+        def stream_auto_push(self, config=None, **kw):
+            self.stream_cfg_passed = config
+            try:
+                while True:
+                    time.sleep(0.005)
+                    yield make_frame()
+            finally:
+                self.disable_auto_push()
+
+        def close(self):
+            self.closed = True
+
+    board = BusyFourFingerBoard("FAKE")
+    assert quiesce_high_speed_board(board, attempts=4, quiet_s=0.0) is True
+    assert board.disable_calls == 3
+    assert board.transport.resets >= 3
+
+    fw, cfg = read_high_speed_board_info(board, calibrate=True)
+    assert fw == "ADAPTER_FW02.40"
+    assert cfg.active_modules == four_ids
+    assert board.cfg_calls == 2
+    assert board.calibrated is True
+
+    import paxini_sdk
+
+    monkeypatch.setattr(paxini_sdk, "HighSpeedHandBoard", BusyFourFingerBoard)
+    worker = _BoardWorker("FAKE", board_idx=0, calibrate=True).open()
+    try:
+        assert worker.firmware == "ADAPTER_FW02.40"
+        assert worker.modules == ["Thumb-Tip", "Index-Tip", "Ring-Tip", "Little-Tip"]
+        assert worker.point_counts == {m: 85 for m in worker.modules}
+        time.sleep(0.03)
+        assert worker.board.stream_cfg_passed is worker.auto_push_config
+    finally:
+        b = worker.board
+        worker.close()
+        assert b.closed is True
+        assert b.disable_calls >= 2

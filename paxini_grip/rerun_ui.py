@@ -505,6 +505,8 @@ def run_live(
 ) -> int:
     from paxini_sdk import HighSpeedHandBoard, registers
 
+    from .sensor import board_call_with_retry, read_high_speed_board_info
+
     rr, _ = _import_rerun()
     resolved_port = port or detect_paxini_port("")
     if not resolved_port:
@@ -515,16 +517,8 @@ def run_live(
     active_only = not stream_all
 
     with HighSpeedHandBoard(resolved_port, baudrate=baud) as hand:
-        try:
-            firmware = hand.read_version()
-        except Exception:
-            try:
-                hand.disable_auto_push()
-            except Exception:
-                pass
-            firmware = hand.read_version()
-
-        active_ids = hand.read_active_modules()
+        firmware, auto_cfg = read_high_speed_board_info(hand, calibrate=False)
+        active_ids = auto_cfg.active_modules
         if not active_ids:
             sys.exit("No active modules found on board.")
 
@@ -537,7 +531,7 @@ def run_live(
         for m_id in active_ids:
             name = registers.MODULE_NAMES[m_id]
             slug = name.lower().replace("-", "_")
-            n_pts = hand.read_distribution_point_count(m_id)
+            n_pts = int(auto_cfg.point_counts.get(m_id, 0))
             coords, label = resolve_surface_coords(n_pts, sensor_part)
             finger_specs.append((name, slug))
             coords_by_name[name] = coords
@@ -547,7 +541,7 @@ def run_live(
 
         if calibrate:
             print("Calibrating (don't touch sensors) ...")
-            hand.calibrate()
+            board_call_with_retry(hand, hand.calibrate)
             print("Calibration successful.")
 
         header = f"FW {firmware} · {len(finger_specs)}×{next(iter(n_pts_by_name.values()))} taxels"
@@ -577,7 +571,7 @@ def run_live(
         t0 = time.monotonic()
         total_frames = 0
         try:
-            for frame in hand.stream_auto_push(duration=duration):
+            for frame in hand.stream_auto_push(duration=duration, config=auto_cfg):
                 t_now = time.monotonic() - t0
                 rr.set_time("session_s", duration=t_now)
 

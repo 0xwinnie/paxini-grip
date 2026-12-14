@@ -155,6 +155,7 @@ class _BoardWorker:
         self.baud = baud
         self.do_calibrate = calibrate
         self.board = None
+        self.auto_push_config = None
         self.firmware = ""
         self.modules: List[str] = []
         self.point_counts: Dict[str, int] = {}
@@ -169,27 +170,27 @@ class _BoardWorker:
     def open(self) -> "_BoardWorker":
         from paxini_sdk import HighSpeedHandBoard, registers
 
+        from .sensor import read_high_speed_board_info
+
         self.board = HighSpeedHandBoard(self.port, baudrate=self.baud)
         self.board.open()
         try:
-            self.firmware = self.board.read_version()
+            self.firmware, self.auto_push_config = read_high_speed_board_info(
+                self.board, calibrate=self.do_calibrate
+            )
+            active_ids = self.auto_push_config.active_modules
+            if not active_ids:
+                raise RuntimeError(f"Board on {self.port} reports no active modules")
+            self.modules = []
+            self.point_counts = {}
+            for m_id in active_ids:
+                name = registers.MODULE_NAMES[m_id]
+                self.modules.append(name)
+                self.point_counts[name] = int(self.auto_push_config.point_counts.get(m_id, 0))
         except Exception:
-            try:
-                self.board.disable_auto_push()
-            except Exception:
-                pass
-            self.firmware = self.board.read_version()
-
-        active_ids = self.board.read_active_modules()
-        if not active_ids:
-            raise RuntimeError(f"Board on {self.port} reports no active modules")
-        for m_id in active_ids:
-            name = registers.MODULE_NAMES[m_id]
-            self.modules.append(name)
-            self.point_counts[name] = self.board.read_distribution_point_count(m_id)
-
-        if self.do_calibrate:
-            self.board.calibrate()
+            self.board.close()
+            self.board = None
+            raise
 
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -197,7 +198,7 @@ class _BoardWorker:
         return self
 
     def _run(self) -> None:
-        gen = self.board.stream_auto_push()
+        gen = self.board.stream_auto_push(config=self.auto_push_config)
         try:
             for frame in gen:
                 if self._stop.is_set():
@@ -218,11 +219,14 @@ class _BoardWorker:
             return self._frame_seq, dict(self._latest_forces), dict(self._latest_dist)
 
     def close(self) -> None:
+        from .sensor import quiesce_high_speed_board
+
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2.0)
             self._thread = None
         if self.board:
+            quiesce_high_speed_board(self.board, attempts=2, quiet_s=0.04)
             self.board.close()
             self.board = None
 

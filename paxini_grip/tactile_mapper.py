@@ -1567,6 +1567,25 @@ def run_mapper(
                     rr.log("signals/fz/safe_max", rr.Scalars(2.8))
                     rr.log("signals/fz/crush_risk", rr.Scalars(3.5))
 
+                # Contact deadlock guard: if a tight Velcro glove strap pins one finger above threshold
+                # for > 5.5 s continuously, zero any flat-lined strapped finger and force-release so QA
+                # and Gemini sculpting NEVER freeze indefinitely.
+                force_release = False
+                if in_contact and currently_active and (t_now - contact_start_t) >= 5.5:
+                    for stuck_name in list(currently_active):
+                        ep_s = episode.get(stuck_name, [])
+                        recent_fz = [r[2] for r in ep_s[-40:]] if ep_s else []
+                        if len(recent_fz) >= 15 and (max(recent_fz) - min(recent_fz)) <= 0.30:
+                            w_s, raw_m_s = finger_binding[stuck_name]
+                            _, f_s, _ = snaps[w_s.board_idx]
+                            rfx_s, rfy_s, rfz_s = f_s.get(raw_m_s, (0.0, 0.0, 0.0))
+                            tare_tracker.force_tare(stuck_name, rfx_s, rfy_s, rfz_s)
+                            msg_t = f"[AUTO-TARE] Cleared steady strap pre-load on {stuck_name} ({rfz_s:.2f} N)"
+                            print(f"  {msg_t}")
+                            sess_log.log(msg_t, {"event": "auto_tare_strap", "finger": stuck_name, "fz_n": rfz_s})
+                    force_release = True
+                    currently_active = []
+
                 if cam_worker is not None:
                     cam_worker.set_touch_active(bool(currently_active))
 
@@ -1713,12 +1732,13 @@ def run_mapper(
                         last_ui_t = t_now
 
                 elif in_contact:
-                    # 120 ms release debounce prevents noisy split episodes
-                    if release_start_t is None:
-                        release_start_t = t_now
-                        continue
-                    if (t_now - release_start_t) < 0.12:
-                        continue
+                    # 120 ms release debounce prevents noisy split episodes (bypassed on deadlock force_release)
+                    if not force_release:
+                        if release_start_t is None:
+                            release_start_t = t_now
+                            continue
+                        if (t_now - release_start_t) < 0.12:
+                            continue
                     release_start_t = None
 
                     if mode == "walk":

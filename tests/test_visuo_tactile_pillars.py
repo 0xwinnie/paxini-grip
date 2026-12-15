@@ -519,3 +519,32 @@ def test_fresh_dough_force_invariant_proofing_qa_and_black_glove_contact():
     loc = locate_touch_in_roi(bright_dough, (80, 80, 400, 300), ref_same)
     assert loc is not None
     assert 120 <= loc[0] <= 220 and 110 <= loc[1] <= 230
+
+    # Thumb-Tip low-pressure wide-pad dough press (ep_0059/ep_0060: 4.2 N, 192 kPa, 100% bounce) -> PASS!
+    thumb_dough = FingerTouchFeatures(
+        "Thumb-Tip", peak_fz_n=4.2, peak_kpa=192.0, contact_area_mm2=21.0,
+        compliance_mm2_per_n=5.0, crackle_drops=0.0, shear_ratio_mu=0.16,
+        taxel_cv=0.32, hysteresis_pct=15.0, springback_pct=85.0,
+        std_compliance_mm2_per_n=6.9, std_kpa=144.0, early_compliance_mm2_per_n=10.4,
+        contact_duration_s=1.2,
+    )
+    assert classify_column_state(thumb_dough, is_dough=True) == "fresh_soft"
+
+    # Brick-hard dense unproofed dough (>= 1600 kPa) still REJECTS!
+    brick_dough = FingerTouchFeatures(
+        "Ring-Tip", peak_fz_n=6.5, peak_kpa=1750.0, contact_area_mm2=25.0,
+        compliance_mm2_per_n=3.8, crackle_drops=0.0, shear_ratio_mu=0.25,
+        taxel_cv=0.28, hysteresis_pct=5.0, springback_pct=95.0,
+        std_compliance_mm2_per_n=9.0, std_kpa=820.0, early_compliance_mm2_per_n=14.0,
+        contact_duration_s=0.9,
+    )
+    assert classify_column_state(brick_dough, is_dough=True) == "stale_hard"
+
+    # Velcro-strap stuck-finger recovery: AutoTareTracker zeroes steady 0.95 N strap bias even while in_contact=True!
+    from paxini_grip.voxel_map import AutoTareTracker
+
+    tare = AutoTareTracker(["Thumb-Tip", "Middle-Tip"])
+    fz_out = 0.95
+    for step in range(40):
+        _, _, fz_out = tare.apply("Middle-Tip", 0.0, 0.0, 0.95, t_s=step * 0.15, in_contact=True)
+    assert fz_out < 0.25

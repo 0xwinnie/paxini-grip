@@ -525,10 +525,10 @@ class AutoTareTracker:
         finger_names: Sequence[str],
         *,
         enabled: bool = True,
-        idle_band_n: float = 0.30,
-        max_offset_n: float = 0.65,
-        settle_s: float = 2.5,
-        ema_alpha: float = 0.04,
+        idle_band_n: float = 0.35,
+        max_offset_n: float = 2.0,
+        settle_s: float = 2.0,
+        ema_alpha: float = 0.06,
     ):
         self.enabled = enabled
         self.idle_band_n = float(idle_band_n)
@@ -538,6 +538,17 @@ class AutoTareTracker:
         self.offsets: Dict[str, Tuple[float, float, float]] = {n: (0.0, 0.0, 0.0) for n in finger_names}
         self._quiet_since: Dict[str, Optional[float]] = {n: None for n in finger_names}
         self._prev_raw_fz: Dict[str, float] = {n: 0.0 for n in finger_names}
+
+    def force_tare(self, finger_name: str, fx: float, fy: float, fz: float) -> None:
+        """Immediately latch a stuck Velcro-strap pre-load offset for ``finger_name``."""
+        if not self.enabled:
+            return
+        self.offsets[finger_name] = (
+            float(np.clip(fx, -self.max_offset_n, self.max_offset_n)),
+            float(np.clip(fy, -self.max_offset_n, self.max_offset_n)),
+            float(np.clip(fz, -self.max_offset_n, self.max_offset_n)),
+        )
+        self._quiet_since[finger_name] = None
 
     def apply(
         self,
@@ -549,7 +560,7 @@ class AutoTareTracker:
         *,
         in_contact: bool = False,
     ) -> Tuple[float, float, float]:
-        """Return drift-corrected ``(fx, fy, fz)`` and gently update idle offset when quiet."""
+        """Return drift-corrected ``(fx, fy, fz)`` and neutralize idle or steady strap pre-load."""
         if not self.enabled:
             return (fx, fy, fz)
         ox, oy, oz = self.offsets.get(finger_name, (0.0, 0.0, 0.0))
@@ -558,19 +569,24 @@ class AutoTareTracker:
         prev_fz = self._prev_raw_fz.get(finger_name, fz)
         self._prev_raw_fz[finger_name] = fz
         steady = abs(fz - prev_fz) <= 0.06
+        # Allow normal idle drift tracking OR steady stuck-strap recovery (up to max_offset_n)
+        # so a single tight Velcro strap holding 0.4-1.8 N flat never deadlocks the whole glove.
         near_idle = (not in_contact) and (abs(fz - oz) <= self.idle_band_n) and (abs(fz) <= self.max_offset_n)
+        stuck_strap = in_contact and steady and (abs(fz) <= self.max_offset_n)
 
-        if near_idle and steady:
+        if (near_idle and steady) or stuck_strap:
             q_start = self._quiet_since.get(finger_name)
             if q_start is None:
                 self._quiet_since[finger_name] = t_s
-            elif (t_s - q_start) >= self.settle_s:
-                a = self.ema_alpha
-                nx = float(np.clip((1.0 - a) * ox + a * fx, -self.max_offset_n, self.max_offset_n))
-                ny = float(np.clip((1.0 - a) * oy + a * fy, -self.max_offset_n, self.max_offset_n))
-                nz = float(np.clip((1.0 - a) * oz + a * fz, -self.max_offset_n, self.max_offset_n))
-                self.offsets[finger_name] = (nx, ny, nz)
-                cfx, cfy, cfz = fx - nx, fy - ny, max(0.0, fz - nz)
+            else:
+                req_s = self.settle_s if near_idle else max(self.settle_s + 0.8, 2.8)
+                if (t_s - q_start) >= req_s:
+                    a = self.ema_alpha if near_idle else 0.25
+                    nx = float(np.clip((1.0 - a) * ox + a * fx, -self.max_offset_n, self.max_offset_n))
+                    ny = float(np.clip((1.0 - a) * oy + a * fy, -self.max_offset_n, self.max_offset_n))
+                    nz = float(np.clip((1.0 - a) * oz + a * fz, -self.max_offset_n, self.max_offset_n))
+                    self.offsets[finger_name] = (nx, ny, nz)
+                    cfx, cfy, cfz = fx - nx, fy - ny, max(0.0, fz - nz)
         else:
             self._quiet_since[finger_name] = None
 
@@ -744,24 +760,32 @@ def classify_column_state(feat: FingerTouchFeatures, *, is_dough: bool = False) 
     if eff_comp >= 145.0 and feat.peak_fz_n < 1.1:
         return "hollow_void"
     if (
-        (not math.isnan(feat.relax_pct) and feat.relax_pct >= 28.0)
+        (not math.isnan(feat.relax_pct) and feat.relax_pct >= (32.0 if is_dough else 28.0))
         or (not math.isnan(sb) and sb < 48.0 and feat.crackle_drops < 1.0 and feat.peak_kpa < 1200.0)
     ):
         return "underbaked_gummy"
-    # Extreme point-contact pressure (2-day-old rock-hard bread reads 1,680–6,820 kPa;
-    # soft fresh dough even bottomed out at 4.5 N stays below 1,000 kPa).
+
+    if is_dough:
+        # Baker's Poke Proofing Test for raw/rested dough (no baked crust):
+        # Soft conforming dough across all 4 fingertips (including Thumb-Tip low-pressure dome pads)
+        # stays below 1,600 kPa; only genuinely brick-hard/unhydrated dense dough trips stiffness.
+        if feat.peak_kpa >= 1600.0 or (math.isfinite(eff_kpa) and eff_kpa >= 750.0 and eff_comp < 12.0):
+            return "stale_hard"
+        return "fresh_soft"
+
+    # Baked bread rules: extreme point-contact pressure (2-day-old rock-hard bread reads 1,680–6,820 kPa)
     if feat.peak_kpa >= 1200.0:
         return "stale_hard"
-    # Yuan Stage-1 initial loading compliance: genuinely rigid/stale crust refuses to conform
-    # even at light initial load (< 26 mm²/N vs 38–120 mm²/N on rested dough & fresh bread).
-    if math.isfinite(early_comp) and early_comp < 26.0:
-        return "stale_hard"
-    # Standardized AACC 0.6–2.5 N softness check (or peak compliance when std_compliance unavailable).
-    if eff_comp < 15.0 or (math.isfinite(eff_kpa) and eff_kpa >= 550.0 and eff_comp < 20.0):
-        return "stale_hard"
-    if feat.crackle_drops < 1.0 and eff_comp < 18.0 and feat.peak_fz_n >= 2.2:
-        return "stale_hard"
-    if feat.crackle_drops >= 1.0 and not is_dough:
+    # Low-pressure softness invariant: genuinely soft wide-pad presses (e.g. Thumb-Tip <= 450 kPa)
+    soft_pressure = (feat.peak_kpa <= 450.0 and math.isfinite(eff_kpa) and eff_kpa <= 350.0 and eff_comp >= 12.0)
+    if not soft_pressure:
+        if math.isfinite(early_comp) and early_comp < 26.0:
+            return "stale_hard"
+        if eff_comp < 15.0 or (math.isfinite(eff_kpa) and eff_kpa >= 550.0 and eff_comp < 20.0):
+            return "stale_hard"
+        if feat.crackle_drops < 1.0 and eff_comp < 18.0 and feat.peak_fz_n >= 2.2:
+            return "stale_hard"
+    if feat.crackle_drops >= 1.0:
         return "fresh_crispy"
     return "fresh_soft"
 

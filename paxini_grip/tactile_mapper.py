@@ -198,21 +198,61 @@ class _BoardWorker:
         return self
 
     def _run(self) -> None:
-        gen = self.board.stream_auto_push(config=self.auto_push_config)
-        try:
-            for frame in gen:
-                if self._stop.is_set():
-                    break
-                forces = frame.resultant_forces_newtons
-                dist = frame.distributed_forces
-                with self._lock:
-                    self._latest_forces = forces
-                    self._latest_dist = dist
-                    self._frame_seq += 1
-        except BaseException as e:
-            self.error = e
-        finally:
-            gen.close()
+        from .sensor import quiesce_high_speed_board, stream_auto_push_resilient
+
+        last_err: Optional[BaseException] = None
+        for attempt in range(3):
+            if self._stop.is_set():
+                return
+            gen = stream_auto_push_resilient(self.board, config=self.auto_push_config)
+            got_frame = False
+            sat_streak: Dict[str, int] = {}
+            masked_fingers: set[str] = set()
+            try:
+                for frame in gen:
+                    if self._stop.is_set():
+                        return
+                    got_frame = True
+                    forces = dict(frame.resultant_forces_newtons)
+                    dist = dict(frame.distributed_forces)
+                    # Detect any fingertip with a loose/shorted FPC pegged at 25.5 N full-scale
+                    for mod_name, fv in list(forces.items()):
+                        if fv[2] >= 25.4:
+                            sat_streak[mod_name] = sat_streak.get(mod_name, 0) + 1
+                            if sat_streak[mod_name] == 10 and mod_name not in masked_fingers:
+                                masked_fingers.add(mod_name)
+                                print(
+                                    f"\n  [WARN] {mod_name} is pegged at 25.5 N saturation (loose/pinched FPC cable) — "
+                                    "masking it to 0 N so your other fingers keep working cleanly!",
+                                    flush=True,
+                                )
+                        else:
+                            sat_streak[mod_name] = 0
+                            if mod_name in masked_fingers:
+                                masked_fingers.discard(mod_name)
+                        if mod_name in masked_fingers:
+                            forces[mod_name] = (0.0, 0.0, 0.0)
+                            n_p = len(dist.get(mod_name, ()))
+                            dist[mod_name] = [(0, 0, 0)] * n_p
+                    with self._lock:
+                        self._latest_forces = forces
+                        self._latest_dist = dist
+                        self._frame_seq += 1
+                return
+            except BaseException as e:
+                last_err = e
+                if got_frame or self._stop.is_set() or attempt >= 2:
+                    self.error = e
+                    return
+                quiesce_high_speed_board(self.board, attempts=2, quiet_s=0.08, force_disable=True)
+                time.sleep(0.15)
+            finally:
+                try:
+                    gen.close()
+                except Exception:
+                    pass
+        if last_err is not None and not self._stop.is_set():
+            self.error = last_err
 
     def snapshot(self) -> Tuple[int, Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]:
         with self._lock:

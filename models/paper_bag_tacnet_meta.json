@@ -1,0 +1,64 @@
+{
+  "schema": "paxini_tacnet91_v1",
+  "model_generation": 1,
+  "class_names": [
+    "baguette_slice",
+    "bread",
+    "croissant",
+    "fresh_dough",
+    "soft_roll"
+  ],
+  "display_names": {
+    "baguette_slice": "Baguette Slice",
+    "bread": "Bread",
+    "croissant": "Croissant",
+    "fresh_dough": "Fresh Dough",
+    "soft_roll": "Soft Roll"
+  },
+  "qa_status_map": {
+    "baguette_slice": "PASS",
+    "bread": "PASS",
+    "croissant": "PASS",
+    "fresh_dough": "PASS",
+    "soft_roll": "PASS"
+  },
+  "spoken_templates": {
+    "baguette_slice": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "bread": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "croissant": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "fresh_dough": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "soft_roll": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back."
+  },
+  "total_episodes": 82,
+  "holdout_accuracy": 0.7647,
+  "accuracy_history": [
+    {
+      "generation": 1,
+      "holdout_accuracy": 0.7647,
+      "holdout_macro_f1": 0.5406,
+      "total_episodes": 82,
+      "train_episodes": 65,
+      "test_episodes": 17,
+      "timestamp_utc": "2026-12-16T10:56:37+00:00"
+    }
+  ],
+  "ablation": {
+    "split": "locked_benchmark_holdout",
+    "n_test_episodes": 17,
+    "load_cell_1axis": {
+      "label": "1-Axis Load Cell (Fz peak/rise)",
+      "accuracy": 0.5882,
+      "macro_f1": 0.2899
+    },
+    "resultant_wrench_3axis": {
+      "label": "3-Axis Resultant Wrench",
+      "accuracy": 0.6471,
+      "macro_f1": 0.24
+    },
+    "tacnet91_full_array": {
+      "label": "4-Finger x 85-Taxel TacNet-91Hz",
+      "accuracy": 0.7647,
+      "macro_f1": 0.5406
+    }
+  }
+}

@@ -361,6 +361,89 @@ def cmd_calibrate_gate(a):
         sys.exit(rc)
 
 
+def cmd_collect_bag(a):
+    from . import challenge_runner
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    rc = challenge_runner.run_collect_bag(
+        label=a.label,
+        sample_id=a.sample_id,
+        target=a.target,
+        out_dir=a.out,
+        ports=ports,
+        baud=a.baud,
+        calibrate=a.calibrate,
+        camera_index=a.camera,
+        vlm_model=a.vlm_model,
+        vlm_interval=a.vlm_interval,
+        threshold_n=a.threshold_n,
+        threshold_lsb=a.threshold_lsb,
+        sensor_part=a.sensor_part,
+        audio=a.audio,
+        no_viewer=a.no_viewer,
+        spawn=a.spawn,
+        auto_tare=not a.no_auto_tare,
+        allow_bag_wall=a.allow_bag_wall,
+    )
+    if rc:
+        sys.exit(rc)
+
+
+def cmd_export_colab(a):
+    from .blind_classifier import merge_and_export_colab_bundle
+
+    summary = merge_and_export_colab_bundle(
+        dataset_dirs=a.datasets,
+        out_zip=a.out,
+        benchmark_split_path=a.benchmark_split,
+        test_fraction=a.test_fraction,
+        seed=a.seed,
+    )
+    print(f"Exported Colab bundle -> {summary['out_zip']}")
+    if summary.get("benchmark_split_path"):
+        print(f"Locked benchmark split -> {summary['benchmark_split_path']}")
+    print(
+        f"Episodes: {summary['total_episodes']} total "
+        f"(train={summary['train_episodes']}, test={summary['test_episodes']}) | "
+        f"skipped: unverified={summary['skipped_unverified']}, duplicates={summary['skipped_duplicates']}"
+    )
+    tiers = summary.get("trust_tier_counts") or {}
+    print(
+        f"Trust tiers: GOLD={tiers.get('GOLD', 0)}, SILVER={tiers.get('SILVER', 0)} | "
+        f"corrections (2x weight)={summary.get('correction_count', 0)}"
+    )
+    print("Class balance:")
+    for cls_name, cnt in dict(summary.get("class_counts") or {}).items():
+        print(f"  - {cls_name:24s}: {cnt}")
+
+
+def cmd_challenge(a):
+    from . import challenge_runner
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    rc = challenge_runner.run_paper_bag_challenge(
+        model_path=a.model,
+        online_state_path=a.online_state,
+        live_dataset_dir=a.live_dataset,
+        reset_online=a.reset_online,
+        ports=ports,
+        baud=a.baud,
+        calibrate=a.calibrate,
+        camera_index=a.camera,
+        blind=a.blind,
+        audio=a.audio,
+        threshold_n=a.threshold_n,
+        threshold_lsb=a.threshold_lsb,
+        sensor_part=a.sensor_part,
+        auto_tare=not a.no_auto_tare,
+        show_arrows=not a.no_arrows,
+        spawn=a.spawn,
+        no_viewer=a.no_viewer,
+    )
+    if rc:
+        sys.exit(rc)
+
+
 def cmd_sniff(a):
     from . import sniff as sn
 
@@ -724,6 +807,90 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--threshold-lsb", type=int, default=3)
     p.add_argument("--sensor-part", default=None)
     p.set_defaults(func=cmd_calibrate_gate)
+
+    p = sub.add_parser(
+        "collect-bag",
+        help="collect 91 Hz GOLD Paper-Bag Challenge tactile episodes on real GEN4 hardware",
+    )
+    p.add_argument("--label", required=True, help="target object class label (e.g. pretzel, fake_foam, or 'auto' with --camera)")
+    p.add_argument("--sample-id", default=None, help="physical specimen ID for honest train/test grouping (auto if omitted)")
+    p.add_argument("--target", type=int, default=25, help="number of valid episodes to collect (default: 25)")
+    p.add_argument("--out", type=Path, default=Path("data/datasets/paper_bag_v1"), help="output dataset directory")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", help="zero all connected boards before capture")
+    p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="capture live webcam RGB keyframes + VLM metadata during training collection (default camera 0)")
+    p.add_argument("--vlm-model", default=None, help="Gemini VLM model name when --camera is enabled")
+    p.add_argument("--vlm-interval", type=float, default=2.0, help="seconds between Gemini VLM refreshes when --camera is enabled")
+    p.add_argument("--threshold-n", type=float, default=0.35, help="normal force Fz activation threshold in Newtons")
+    p.add_argument("--threshold-lsb", type=int, default=3, help="per-taxel Fz LSB activation threshold")
+    p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--audio", action="store_true", help="play non-blocking macOS chimes & completion speech")
+    p.add_argument("--no-viewer", action="store_true", help="skip launching/connecting Rerun viewer")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove drift auto-tare")
+    p.add_argument("--allow-bag-wall", action="store_true", help="relax Bag-Entry Guard to capture negative bag-wall brushes")
+    p.set_defaults(func=cmd_collect_bag)
+
+    p = sub.add_parser(
+        "export-colab",
+        help="merge, deduplicate, weight, and zip tactile datasets + locked benchmark split for Colab TacNet91Hz training",
+    )
+    p.add_argument(
+        "--datasets",
+        type=Path,
+        nargs="+",
+        default=[Path("data/datasets/paper_bag_v1")],
+        help="one or more recorded dataset directories to merge",
+    )
+    p.add_argument("--out", type=Path, default=Path("data/exports/paper_bag_v1.zip"), help="output Colab .zip path")
+    p.add_argument(
+        "--benchmark-split",
+        type=Path,
+        default=Path("data/exports/benchmark_split.json"),
+        help="locked sample_id train/test split JSON preserved across model generations",
+    )
+    p.add_argument(
+        "--test-fraction",
+        type=float,
+        default=0.2,
+        help="holdout fraction of specimen sample_ids per class (default: 0.2 = 20%%)",
+    )
+    p.add_argument("--seed", type=int, default=42, help="deterministic split RNG seed (default: 42)")
+    p.set_defaults(func=cmd_export_colab)
+
+    p = sub.add_parser(
+        "challenge",
+        help="launch the 100%% Rerun Paper-Bag Blindfolded Tactile Challenge with live Tier-1 recursive learning",
+    )
+    p.add_argument("--model", type=Path, default=Path("models/paper_bag_tacnet.npz"), help="TacNet91Hz .npz weights path")
+    p.add_argument(
+        "--online-state",
+        type=Path,
+        default=Path("models/paper_bag_online_state.npz"),
+        help="Tier-1 online memory & enrolled classes .npz path",
+    )
+    p.add_argument(
+        "--live-dataset",
+        type=Path,
+        default=Path("data/datasets/paper_bag_live"),
+        help="directory where confirmed/corrected/enrolled live 91 Hz episodes are recorded",
+    )
+    p.add_argument("--reset-online", action="store_true", help="clear prior Tier-1 online updates before starting")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", help="zero all connected boards before streaming")
+    p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="optional webcam index (auto-detects tape/blindfold)")
+    p.add_argument("--blind", action="store_true", help="force red CAMERA BLIND (0%% vision) banner & disable vision teacher")
+    p.add_argument("--audio", action="store_true", help="enable non-blocking macOS chimes & Samantha TTS spoken reveals")
+    p.add_argument("--threshold-n", type=float, default=0.35, help="normal force Fz activation threshold in Newtons")
+    p.add_argument("--threshold-lsb", type=int, default=3, help="per-taxel Fz LSB activation threshold")
+    p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove drift auto-tare")
+    p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force & shear arrows")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-viewer", action="store_true", help="skip launching/connecting Rerun viewer")
+    p.set_defaults(func=cmd_challenge)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")
     p.add_argument("--port")

@@ -258,7 +258,93 @@ def read_high_speed_board_info(
     config = board_call_with_retry(board, board.read_auto_push_config, retries=retries)
     if calibrate:
         board_call_with_retry(board, board.calibrate, retries=retries)
+        # GEN4 4-finger calibration can emit a trailing 0x17 response / busy window;
+        # settle briefly and flush RX so enable_auto_push() never reads stale 0x17 bytes.
+        time.sleep(0.18)
+        transport = getattr(board, "transport", None)
+        if transport is not None:
+            try:
+                transport.reset_input()
+            except Exception:
+                pass
     return firmware, config
+
+
+def stream_auto_push_resilient(
+    board,
+    *,
+    config=None,
+    per_frame_timeout: float = 0.5,
+):
+    """Stream GEN4/GEN3 auto-push frames even if one fingertip reports a health flag (e.g. 0x17).
+
+    Delegates to ``board.stream_auto_push(config=config)`` on healthy boards. In ``paxini-sdk``,
+    ``enable_auto_push()`` inspects the *first* streaming ``AA 56`` frame and raises
+    ``DeviceError("auto-push reg write failed, code 0x..")`` whenever ``error_code != 0``
+    (for instance, if a single fingertip FPC cable is loose or pegged at 25.5 N saturation).
+    When that happens, the board is already actively streaming valid 91 Hz frames for the
+    healthy fingers, so this generator falls back cleanly to reading the live ``AA 56`` stream.
+    """
+    from paxini_sdk import AutoPushFrame
+    from paxini_sdk.exceptions import DeviceError, FrameError, TimeoutError as PaxiniTimeoutError
+    from paxini_sdk.protocol import parse_auto_push
+
+    if config is None:
+        config = board.read_auto_push_config()
+
+    yielded_any = False
+    try:
+        for frame in board.stream_auto_push(config=config):
+            yielded_any = True
+            yield frame
+        return
+    except DeviceError as exc:
+        if yielded_any or "auto-push reg write failed" not in str(exc):
+            raise
+        code_hex = f"0x{getattr(exc, 'code', 0):02X}"
+        print(
+            f"  [WARN] GEN4 board reported sensor warning {code_hex} on auto-push start "
+            "(likely a loose/saturated fingertip cable) — streaming healthy fingers anyway!",
+            flush=True,
+        )
+
+    # Note: board.stream_auto_push's finally block did not run enable->disable cleanly,
+    # or if it did, re-send the raw REG_AUTO_PUSH=1 write without aborting on non-zero error_code.
+    from paxini_sdk import registers
+    from paxini_sdk.protocol import FUNC_WRITE_SIMPLE, RESP_HEAD_AUTO_PUSH, build_simple_request
+
+    req = build_simple_request(FUNC_WRITE_SIMPLE, registers.REG_AUTO_PUSH, data=b"\x01")
+    try:
+        board.transport.transaction(
+            req,
+            expected_head=RESP_HEAD_AUTO_PUSH,
+            response_delay=0.05,
+            timeout=getattr(board, "response_timeout", 1.0),
+        )
+    except Exception:
+        pass
+
+    try:
+        while True:
+            try:
+                raw = board.transport.read_auto_push_frame(timeout=per_frame_timeout)
+            except PaxiniTimeoutError:
+                continue
+            try:
+                parsed = parse_auto_push(raw)
+            except FrameError:
+                continue
+            yield AutoPushFrame(
+                config=config,
+                error_code=parsed.error_code,
+                valid_data=parsed.valid_data,
+                raw=parsed.raw,
+            )
+    finally:
+        try:
+            board.disable_auto_push()
+        except Exception:
+            pass
 
 
 class PaxiniSensorReader(_ThreadedReader):

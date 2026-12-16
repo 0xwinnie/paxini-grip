@@ -28,8 +28,10 @@ firmware/.vscode/
 data/sessions/
 data/datasets/
 data/demo/
+data/exports/
 models/*.joblib
 *.parquet
+*.zip
 
 # Local secrets
 .env

@@ -529,12 +529,14 @@ class AutoTareTracker:
         max_offset_n: float = 2.0,
         settle_s: float = 2.0,
         ema_alpha: float = 0.06,
+        tare_during_contact: bool = True,
     ):
         self.enabled = enabled
         self.idle_band_n = float(idle_band_n)
         self.max_offset_n = float(max_offset_n)
         self.settle_s = float(settle_s)
         self.ema_alpha = float(ema_alpha)
+        self.tare_during_contact = tare_during_contact
         self.offsets: Dict[str, Tuple[float, float, float]] = {n: (0.0, 0.0, 0.0) for n in finger_names}
         self._quiet_since: Dict[str, Optional[float]] = {n: None for n in finger_names}
         self._prev_raw_fz: Dict[str, float] = {n: 0.0 for n in finger_names}
@@ -572,7 +574,7 @@ class AutoTareTracker:
         # Allow normal idle drift tracking OR steady stuck-strap recovery (up to max_offset_n)
         # so a single tight Velcro strap holding 0.4-1.8 N flat never deadlocks the whole glove.
         near_idle = (not in_contact) and (abs(fz - oz) <= self.idle_band_n) and (abs(fz) <= self.max_offset_n)
-        stuck_strap = in_contact and steady and (abs(fz) <= self.max_offset_n)
+        stuck_strap = self.tare_during_contact and in_contact and steady and (abs(fz) <= self.max_offset_n)
 
         if (near_idle and steady) or stuck_strap:
             q_start = self._quiet_since.get(finger_name)

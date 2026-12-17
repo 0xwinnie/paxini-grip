@@ -789,6 +789,23 @@ def _save_captured_episode(
 # ---------------------------------------------------------------------------
 
 
+def _collect_contact(fz, points, threshold_n, threshold_lsb, holding, allow_bag_wall):
+    """Require local pressure for GEN4 collection, even when the strap loads Fz."""
+    if fz < threshold_n:
+        return False
+    z = [point[2] for point in points]
+    hot = sum(value >= threshold_lsb for value in z)
+    if allow_bag_wall:
+        return hot >= 1 or sum(value >= 1 for value in z) >= 4 or fz >= 0.70
+    # A weak, broad offset can survive release. Require a higher local peak
+    # to start than to continue, and never start on resultant force alone.
+    return hot >= 2 and max(z) >= threshold_lsb + (0 if holding else 1)
+
+
+_COLLECT_LIMIT_S = 4.5
+_RELEASE_S = 0.12
+
+
 def run_collect_bag(
     *,
     label: str,
@@ -844,7 +861,7 @@ def run_collect_bag(
             print(f"  - {name}: {n_pts_by_name[name]} pts -> {part_lbl}")
 
         all_names = [n for n, _ in finger_specs]
-        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
         recorder = VisuoTactileDatasetRecorder(
             Path(out_dir),
             task="paper_bag_collection",
@@ -999,10 +1016,8 @@ def run_collect_bag(
                 pts = dist.get(raw_mod, [])
                 frame_forces[name] = (fx, fy, fz)
                 frame_pts[name] = pts
-                n_hot = sum(1 for p in pts if p[2] >= threshold_lsb)
-                n_any = sum(1 for p in pts if p[2] >= 1)
-                is_active = (fz >= threshold_n) and (
-                    n_hot >= (1 if allow_bag_wall else 2) or n_any >= 4 or fz >= 0.70
+                is_active = _collect_contact(
+                    fz, pts, threshold_n, threshold_lsb, in_contact, allow_bag_wall
                 )
                 if is_active:
                     currently_active.append(name)
@@ -1027,20 +1042,13 @@ def run_collect_bag(
                 print(f"\r  [LIVE {collected:02d}/{target_n}] {f_str} | {state_str:<20}", end="", flush=True)
                 last_status_t = last_frame_t
 
-            # Strap-deadlock guard (5.5 s continuous contact)
-            force_release = False
-            if in_contact and currently_active and (t_now - contact_start_t) >= 5.5:
-                for stuck_name in list(currently_active):
-                    w_s, raw_m_s = finger_binding[stuck_name]
-                    _, f_s, _ = snaps[w_s.board_idx]
-                    rfx_s, rfy_s, rfz_s = f_s.get(raw_m_s, (0.0, 0.0, 0.0))
-                    tare_tracker.force_tare(stuck_name, rfx_s, rfy_s, rfz_s)
-                force_release = True
-                currently_active = []
-
             if cam_worker is not None:
                 cam_worker.set_touch_active(bool(currently_active))
+                if latest_cam_bgr is None and not in_contact:
+                    continue
 
+            # A timeout is not a release. Never zero a loaded finger or save
+            # a truncated grasp. Wait for a real release before rearming.
             if currently_active:
                 release_start_t = None
                 if not in_contact:
@@ -1054,7 +1062,7 @@ def run_collect_bag(
                     in_contact = True
                     contact_start_t = t_now
 
-                if (t_now - contact_start_t) <= 4.5:
+                if (t_now - contact_start_t) <= _COLLECT_LIMIT_S:
                     row_tax: List[List[Tuple[int, int, int]]] = []
                     row_wr: List[Tuple[float, float, float]] = []
                     row_met: List[Tuple[float, float, float]] = []
@@ -1077,14 +1085,19 @@ def run_collect_bag(
                         ep_kf_peak = latest_cam_bgr.copy()
 
             elif in_contact:
-                if not force_release:
-                    if release_start_t is None:
-                        release_start_t = t_now
-                        continue
-                    if (t_now - release_start_t) < 0.12:
-                        continue
+                if release_start_t is None:
+                    release_start_t = t_now
+                    continue
+                if t_now - release_start_t < _RELEASE_S:
+                    continue
                 in_contact = False
-                release_start_t = None
+                if release_start_t - contact_start_t > _COLLECT_LIMIT_S:
+                    rejected += 1
+                    last_event = "Contact too long. Fully release before retrying."
+                    print(f"\n  [IGNORED] {last_event}", flush=True)
+                    announcer.chime("reject")
+                    continue
+                print(f"\n  [RELEASE] quiet={t_now - release_start_t:.3f}s", flush=True)
 
                 if len(ep_ts) < 5:
                     continue
@@ -1106,7 +1119,7 @@ def run_collect_bag(
                 else:
                     guard = evaluate_bag_entry_guard(
                         ep,
-                        min_duration_s=0.22,
+                        min_duration_s=0.45,
                         min_peak_fz_n=max(0.50, threshold_n),
                         min_active_taxels=2,
                     )

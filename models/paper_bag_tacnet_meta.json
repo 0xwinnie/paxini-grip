@@ -2,63 +2,71 @@
   "schema": "paxini_tacnet91_v1",
   "model_generation": 1,
   "class_names": [
-    "baguette_slice",
-    "bread",
-    "croissant",
-    "fresh_dough",
-    "soft_roll"
+    "flaky_croissant",
+    "raw_dough",
+    "stale_baguette",
+    "fresh_soft_bun",
+    "fake_foam",
+    "pretzel",
+    "water_bottle"
   ],
   "display_names": {
-    "baguette_slice": "Baguette Slice",
-    "bread": "Bread",
-    "croissant": "Croissant",
-    "fresh_dough": "Fresh Dough",
-    "soft_roll": "Soft Roll"
+    "flaky_croissant": "Fresh Flaky Croissant",
+    "raw_dough": "Raw Unbaked Dough",
+    "stale_baguette": "Stale Hard Baguette",
+    "fresh_soft_bun": "Fresh Soft Bun",
+    "fake_foam": "Fake Foam Decoy",
+    "pretzel": "Pretzel",
+    "water_bottle": "Water Bottle"
   },
   "qa_status_map": {
-    "baguette_slice": "PASS",
-    "bread": "PASS",
-    "croissant": "PASS",
-    "fresh_dough": "PASS",
-    "soft_roll": "PASS"
+    "flaky_croissant": "PASS",
+    "raw_dough": "WARN",
+    "stale_baguette": "REJECT",
+    "fresh_soft_bun": "PASS",
+    "fake_foam": "DECOY",
+    "pretzel": "PASS",
+    "water_bottle": "PASS"
   },
   "spoken_templates": {
-    "baguette_slice": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
-    "bread": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
-    "croissant": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
-    "fresh_dough": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
-    "soft_roll": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back."
+    "flaky_croissant": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {crackle_drops:.0f} loading crackle drops and {compliance:.0f} compliance.",
+    "raw_dough": "{display_name}! {confidence_pct:.0f} percent sure \u2014 plastic dough feel, only {springback:.0f} percent spring-back.",
+    "stale_baguette": "{display_name}! {confidence_pct:.0f} percent sure \u2014 rigid crust, {compliance:.0f} compliance, zero micro-fractures.",
+    "fresh_soft_bun": "{display_name}! {confidence_pct:.0f} percent sure \u2014 soft {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "fake_foam": "Decoy detected! {display_name}! {confidence_pct:.0f} percent sure \u2014 synthetic {springback:.0f} percent bounce with zero crust crackle.",
+    "pretzel": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "water_bottle": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back."
   },
-  "total_episodes": 82,
-  "holdout_accuracy": 0.7647,
+  "total_episodes": 391,
+  "holdout_accuracy": 0.4857,
   "accuracy_history": [
     {
       "generation": 1,
-      "holdout_accuracy": 0.7647,
-      "holdout_macro_f1": 0.5406,
-      "total_episodes": 82,
-      "train_episodes": 65,
-      "test_episodes": 17,
-      "timestamp_utc": "2026-12-16T10:56:37+00:00"
+      "holdout_accuracy": 0.4857,
+      "holdout_macro_f1": 0.4186,
+      "total_episodes": 391,
+      "train_episodes": 286,
+      "test_episodes": 105,
+      "timestamp_utc": "2026-12-18T10:16:15+00:00"
     }
   ],
   "ablation": {
     "split": "locked_benchmark_holdout",
-    "n_test_episodes": 17,
+    "n_test_episodes": 105,
     "load_cell_1axis": {
       "label": "1-Axis Load Cell (Fz peak/rise)",
-      "accuracy": 0.5882,
-      "macro_f1": 0.2899
+      "accuracy": 0.3714,
+      "macro_f1": 0.266
     },
     "resultant_wrench_3axis": {
       "label": "3-Axis Resultant Wrench",
-      "accuracy": 0.6471,
-      "macro_f1": 0.24
+      "accuracy": 0.3619,
+      "macro_f1": 0.2855
     },
     "tacnet91_full_array": {
       "label": "4-Finger x 85-Taxel TacNet-91Hz",
-      "accuracy": 0.7647,
-      "macro_f1": 0.5406
+      "accuracy": 0.4857,
+      "macro_f1": 0.4186
     }
   }
 }

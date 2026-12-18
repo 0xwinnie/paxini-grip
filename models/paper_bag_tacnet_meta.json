@@ -1,6 +1,6 @@
 {
   "schema": "paxini_tacnet91_v1",
-  "model_generation": 1,
+  "model_generation": 2,
   "class_names": [
     "flaky_croissant",
     "raw_dough",
@@ -38,7 +38,7 @@
     "water_bottle": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back."
   },
   "total_episodes": 391,
-  "holdout_accuracy": 0.4857,
+  "holdout_accuracy": 0.4952,
   "accuracy_history": [
     {
       "generation": 1,
@@ -48,6 +48,18 @@
       "train_episodes": 286,
       "test_episodes": 105,
       "timestamp_utc": "2026-12-18T10:16:15+00:00"
+    },
+    {
+      "generation": 2,
+      "holdout_accuracy": 0.4952,
+      "clean_holdout_accuracy": 0.64,
+      "holdout_macro_f1": 0.3487,
+      "val_loss": 1.7748,
+      "total_episodes": 391,
+      "train_episodes": 286,
+      "test_episodes": 105,
+      "notes": "Collector-invariant feature masking + label smoothing (0.08) + dropout (0.38)",
+      "timestamp_utc": "2026-12-18T17:55:41+00:00"
     }
   ],
   "ablation": {
@@ -68,5 +80,28 @@
       "accuracy": 0.4857,
       "macro_f1": 0.4186
     }
-  }
+  },
+  "clean_holdout_accuracy_no_dead_finger": 0.64,
+  "collector_invariant_masked_features": [
+    "rise_time_s",
+    "duration_s",
+    "active_finger_count"
+  ],
+  "hf_benchmark": [
+    {
+      "model": "1-Axis Load Cell (Fz)",
+      "holdout_accuracy": 0.3714,
+      "holdout_macro_f1": 0.266
+    },
+    {
+      "model": "3-Axis Wrench",
+      "holdout_accuracy": 0.3619,
+      "holdout_macro_f1": 0.2855
+    },
+    {
+      "model": "TacNet-91Hz (Scratch)",
+      "holdout_accuracy": 0.5048,
+      "holdout_macro_f1": 0.3749
+    }
+  ]
 }

@@ -17,12 +17,13 @@ Usage:
         --extra-datasets data/datasets/paper_bag_gen3 \\
         --out data/exports/paper_bag_gen3.zip
 
-    # 4. Evaluate TacNet-91Hz offline accuracy, latency & confusion matrix on locked holdout
-    .venv/bin/python scripts/gen3_boost.py eval \\
-        --model models/paper_bag_tacnet.npz \\
-        --bundle data/exports/paper_bag_joint_391.zip
+    # 4. Evaluate TacNet-91Hz offline accuracy, latency & confusion matrix (auto-downloads public HF bundle!)
+    .venv/bin/python scripts/gen3_boost.py eval
 
-    # 5. Auto-generate Hugging Face Model Card from paper_bag_tacnet_meta.json (optional --push)
+    # 5. Replay real 91 Hz 340-taxel 3D fingertip domes in Rerun (no glove needed!)
+    .venv/bin/python scripts/gen3_boost.py replay
+
+    # 6. Auto-generate Hugging Face Model Card from paper_bag_tacnet_meta.json (optional --push)
     .venv/bin/python scripts/gen3_boost.py model-card --out models/MODEL_CARD.md
 """
 from __future__ import annotations
@@ -34,9 +35,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
+import urllib.request
 import zipfile
 
 import numpy as np
@@ -46,6 +50,28 @@ from paxini_grip.blind_classifier import (
     extract_episode_tensors,
     merge_and_export_colab_bundle,
 )
+
+HF_PUBLIC_BUNDLE_URL = (
+    "https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz/"
+    "resolve/main/paper_bag_joint_391.zip"
+)
+DEFAULT_CACHED_BUNDLE = Path("data/exports/paper_bag_joint_391.zip")
+
+
+def ensure_bundle_zip(bundle: Optional[Path] = None, *, url: str = HF_PUBLIC_BUNDLE_URL) -> Path:
+    """Return a local dataset bundle zip, auto-downloading the public HF bundle if omitted."""
+    target = bundle if bundle is not None else DEFAULT_CACHED_BUNDLE
+    if target.exists():
+        return target
+    if bundle is not None:
+        raise FileNotFoundError(f"Dataset bundle not found: {bundle}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(".zip.part")
+    print(f"Downloading public 391-episode dataset from Hugging Face -> {target} ...")
+    urllib.request.urlretrieve(url, tmp_path)
+    tmp_path.replace(target)
+    print(f"Downloaded {target} ({target.stat().st_size / (1024 * 1024):.2f} MB)")
+    return target
 
 GEN3_BOOST_TARGETS: Tuple[Tuple[str, str, int, str], ...] = (
     (
@@ -159,9 +185,10 @@ def evaluate_model_on_bundle(
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
-    if args.bundle and args.bundle.exists():
-        cov = summarize_bundle_coverage(args.bundle)
-        print(f"Specimen Coverage Audit: {args.bundle}")
+    bundle = ensure_bundle_zip(args.bundle)
+    if bundle.exists():
+        cov = summarize_bundle_coverage(bundle)
+        print(f"Specimen Coverage Audit: {bundle}")
         print(f"{'Class':18s} {'Total':>5s} {'Train(spec)':>12s} {'Test(spec)':>11s}  Status")
         print("-" * 64)
         for cls, row in cov.items():
@@ -261,7 +288,8 @@ def _cmd_package(args: argparse.Namespace) -> int:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
-    report = evaluate_model_on_bundle(args.model, args.bundle, split=args.split)
+    bundle = ensure_bundle_zip(args.bundle)
+    report = evaluate_model_on_bundle(args.model, bundle, split=args.split)
     print(
         f"Model: {report['model']}\n"
         f"Bundle: {report['bundle']} (split={report['split']}, n={report['n_episodes']})\n"
@@ -276,6 +304,28 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"\nSaved JSON report to {args.json_out}")
     return 0
+
+
+def _cmd_replay(args: argparse.Namespace) -> int:
+    """Auto-fetch public HF dataset bundle and launch 100% Rerun 3D dome replay (no glove needed)."""
+    bundle = ensure_bundle_zip(args.bundle)
+    extract_dir = args.extract_dir
+    manifest_path = extract_dir / "manifest.json"
+    if not manifest_path.exists():
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        print(f"Extracting {bundle} -> {extract_dir} ...")
+        with zipfile.ZipFile(bundle, "r") as zf:
+            zf.extractall(extract_dir)
+        merged = extract_dir / "merged_manifest.json"
+        if merged.exists() and not manifest_path.exists():
+            shutil.copy2(merged, manifest_path)
+    cmd = [sys.executable, "-m", "paxini_grip.cli", "replay-dataset", str(extract_dir)]
+    if not args.no_spawn:
+        cmd.append("--spawn")
+    if args.episode:
+        cmd.extend(["--episode", args.episode])
+    print("Launching Rerun 3D tactile replay:", " ".join(cmd))
+    return subprocess.call(cmd)
 
 
 def render_model_card(
@@ -489,12 +539,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_pkg.add_argument("--seed", type=int, default=42)
     p_pkg.set_defaults(func=_cmd_package)
 
-    p_eval = sub.add_parser("eval", help="Evaluate TacNet-91Hz accuracy, latency & confusion matrix on a bundle")
+    p_eval = sub.add_parser("eval", help="Evaluate TacNet-91Hz accuracy & latency (auto-downloads public HF dataset)")
     p_eval.add_argument("--model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
-    p_eval.add_argument("--bundle", type=Path, required=True, help="Exported Colab bundle .zip")
+    p_eval.add_argument(
+        "--bundle",
+        type=Path,
+        default=None,
+        help="Optional local bundle .zip (auto-downloads public 391-ep HF bundle if omitted)",
+    )
     p_eval.add_argument("--split", choices=("test", "train", "all"), default="test")
     p_eval.add_argument("--json-out", type=Path, default=None, help="Optional output JSON report path")
     p_eval.set_defaults(func=_cmd_eval)
+
+    p_rep = sub.add_parser("replay", help="Auto-download public 391-ep HF dataset & launch 100%% Rerun 3D replay (no glove)")
+    p_rep.add_argument("--bundle", type=Path, default=None, help="Optional local bundle .zip")
+    p_rep.add_argument("--extract-dir", type=Path, default=Path("data/exports/hf_replay_391"))
+    p_rep.add_argument("--episode", default=None, help="Optional specific episode_id (e.g. ep_00001)")
+    p_rep.add_argument("--no-spawn", action="store_true", help="Connect to existing Rerun viewer instead of spawning")
+    p_rep.set_defaults(func=_cmd_replay)
 
     p_mc = sub.add_parser("model-card", help="Auto-generate Hugging Face Model Card from paper_bag_tacnet_meta.json")
     p_mc.add_argument("--meta", type=Path, default=Path("models/paper_bag_tacnet_meta.json"))

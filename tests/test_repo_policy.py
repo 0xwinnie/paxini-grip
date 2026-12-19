@@ -170,8 +170,11 @@ def test_water_bottle_qa_status_is_non_bread_and_gen3_boost_cli_valid():
     spec.loader.exec_module(mod)
     parser = mod.build_parser()
     assert "plan" in parser.format_help()
+    assert "eval" in parser.format_help()
+    assert "replay" in parser.format_help()
     assert "model-card" in parser.format_help()
     assert len(mod.GEN3_BOOST_TARGETS) == 3
+    assert "YiChuLau/paxini-paper-bag-tactile-91hz" in mod.HF_PUBLIC_BUNDLE_URL
 
     card = mod.render_model_card(meta_path, REPO_ROOT / "models" / "paper_bag_tacnet.npz")
     assert "YiChuLau/paxini-paper-bag-tactile-91hz" in card

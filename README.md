@@ -5,8 +5,20 @@
 Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **100% in Rerun (`rerun-sdk`)**, and powered by a **Two-Tier Recursive `TacNet-91Hz`** model that gets smarter on every confirmed press and can learn a brand-new mystery object live in **3 touches**.
 
 - **Hugging Face Model & Card:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) ([models/MODEL_CARD.md](models/MODEL_CARD.md) · `38 KB` Gen-2 collector-invariant NumPy weights + full HF benchmark)
-- **Hugging Face Dataset:** [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) (`391` real multi-collector 91 Hz GEN4 episodes across 7 classes)
-- **Colab T4 Trainer:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb)
+- **Hugging Face Dataset & Live Viewer:** [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) (`391` real multi-collector 91 Hz GEN4 episodes across 7 classes)
+- **Colab T4 Trainer (Public Auto-Fetch):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb)
+
+---
+
+## For Judges: Test Everything in 2 Minutes (No Glove Needed!)
+
+| What You Want to Verify | 1-Click / 1-Command Action |
+| :--- | :--- |
+| **Browse the 391 real episodes live** *(no install)* | Open the interactive [Hugging Face Dataset Viewer](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) |
+| **Reproduce full GPU training + TabPFN-v2 / Chronos benchmark** | Click [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb) → **Runtime → Run all** *(auto-pulls public HF dataset, no Drive access needed)* |
+| **Verify exact holdout accuracy & `0.14 ms` CPU latency locally** | `.venv/bin/python scripts/gen3_boost.py eval` *(auto-downloads public `391`-ep HF zip)* |
+| **Watch real 91 Hz 340-taxel 3D fingertip domes in Rerun** | `.venv/bin/python scripts/gen3_boost.py replay` *(auto-downloads + opens Rerun)* |
+| **Run all 172 repo policy, parity & unit tests** | `.venv/bin/python scripts/verify_repo.py` |
 
 ---
 
@@ -156,11 +168,14 @@ paxini-grip replay-dataset data/datasets/pretzel_vs_fake --spawn
 # Run guided 3-item hardware boost (~5-10 min on PaXini GEN4 glove)
 .venv/bin/python scripts/gen3_boost.py collect --out data/datasets/paper_bag_gen3 --calibrate --audio
 
-# Evaluate models/paper_bag_tacnet.npz offline accuracy & latency on any exported zip
-.venv/bin/python scripts/gen3_boost.py eval --model models/paper_bag_tacnet.npz --bundle data/exports/paper_bag_gen3.zip
+# Evaluate models/paper_bag_tacnet.npz offline accuracy & latency (auto-downloads public HF bundle!)
+.venv/bin/python scripts/gen3_boost.py eval
+
+# Replay real 91 Hz 340-taxel 3D domes in Rerun without a glove (auto-downloads public HF bundle!)
+.venv/bin/python scripts/gen3_boost.py replay
 
 # Auto-generate (and optionally --push) the Hugging Face Model Card from paper_bag_tacnet_meta.json
-.venv/bin/python scripts/gen3_boost.py model-card --out /tmp/MODEL_CARD.md
+.venv/bin/python scripts/gen3_boost.py model-card --out models/MODEL_CARD.md
 ```
 
 ### 7. Mandatory Repo Policy & Test Verification

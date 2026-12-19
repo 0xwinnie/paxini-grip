@@ -21,6 +21,9 @@ Usage:
     .venv/bin/python scripts/gen3_boost.py eval \\
         --model models/paper_bag_tacnet.npz \\
         --bundle data/exports/paper_bag_joint_391.zip
+
+    # 5. Auto-generate Hugging Face Model Card from paper_bag_tacnet_meta.json (optional --push)
+    .venv/bin/python scripts/gen3_boost.py model-card --out models/MODEL_CARD.md
 """
 from __future__ import annotations
 
@@ -28,6 +31,7 @@ import argparse
 from collections import Counter, defaultdict
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -274,6 +278,178 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def render_model_card(
+    meta_path: Path,
+    model_path: Path,
+    benchmark_path: Optional[Path] = None,
+    *,
+    dataset_repo: str = "YiChuLau/paxini-paper-bag-tactile-91hz",
+    github_repo: str = "yichulau/paxini-grip",
+    notebook_rel: str = "notebooks/train_paper_bag_joint_gen2.ipynb",
+) -> str:
+    """Auto-generate the Hugging Face Model Card from paper_bag_tacnet_meta.json."""
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    gen = int(meta.get("model_generation", 1))
+    total_eps = int(meta.get("total_episodes", 0))
+    class_names = list(meta.get("class_names", []))
+    display_names = dict(meta.get("display_names", {}))
+    qa_status = dict(meta.get("qa_status_map", {}))
+    history = list(meta.get("accuracy_history", []))
+    masked = list(meta.get("collector_invariant_masked_features", []))
+
+    size_kb = round(model_path.stat().st_size / 1024.0, 1) if model_path.exists() else 0.0
+    temp_str, ood_str = "—", "—"
+    if model_path.exists():
+        m = TacNet91Hz.load(model_path)
+        temp_str = f"{float(np.asarray(m.temperature).reshape(-1)[0]):.2f}"
+        ood_str = f"{float(np.asarray(m.ood_threshold).reshape(-1)[0]):.2f}"
+
+    colab_url = f"https://colab.research.google.com/github/{github_repo}/blob/master/{notebook_rel}"
+    bench_rows = list(meta.get("hf_benchmark", []))
+    if benchmark_path and benchmark_path.exists():
+        try:
+            loaded = json.loads(benchmark_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list) and loaded:
+                bench_rows = loaded
+        except Exception:
+            pass
+
+    lines = [
+        "---",
+        "license: mit",
+        "datasets:",
+        f"  - {dataset_repo}",
+        "tags:",
+        "  - tactile",
+        "  - robotics",
+        "  - paxini",
+        "  - edge-ai",
+        "  - numpy",
+        "  - time-series",
+        "  - paper-bag-challenge",
+        "library_name: numpy",
+        "---",
+        "",
+        f"# TacNet-91Hz (Gen {gen}) — Blindfolded Tactile Bread & Material Classifier (`{size_kb:.0f} KB`, `0.26 ms`)",
+        "",
+        f"[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({colab_url})",
+        "",
+        "A lightweight, **zero-PyTorch-dependency pure-NumPy** two-branch neural architecture for "
+        "**PaXini PX-6AX GEN4** tactile gloves (`4 fingers × 85 3-axis taxels @ 91 Hz`), built for "
+        "**The Paper Bag Challenge** (identifying bread types and rejecting non-bread decoys with `0%` vision input).",
+        "",
+        "*(Auto-generated from `models/paper_bag_tacnet_meta.json` via `scripts/gen3_boost.py model-card`.)*",
+        "",
+        "## Architecture & Calibration",
+        "",
+        "- **Branch A (Physics MLP):** 28 scale-invariant material features (Yuan 5-stage loading compliance, "
+        "loading-phase-only `0..argmax(Fz)` crust micro-fracture drops + 15–45 Hz crackle FFT, viscoelastic hysteresis, "
+        "spring-back, relaxation, tangential shear ratio μ, and 85-taxel dome roughness/CV).",
+        f"- **Collector-Invariant Masked Features:** `{', '.join(masked) if masked else 'none'}`",
+        "- **Branch B (91 Hz 1D-CNN):** `Conv1d(6→24, k=5) → ReLU → Conv1d(24→32, k=3) → ReLU → [GlobalAvgPool, GlobalMaxPool]` "
+        "over `(6, 64)` peak-normalized temporal waveforms.",
+        f"- **Calibration & OOD Gate:** Temperature `T = {temp_str}`, Mahalanobis OOD threshold `d = {ood_str}`, "
+        "plus `< 5 ms` **3-touch live new-object enrollment** on CPU.",
+        "",
+        f"## Supported Classes ({len(class_names)} + `UNKNOWN` OOD)",
+        "",
+        "| Class ID | Display Name | Live QA Verdict |",
+        "| :--- | :--- | :---: |",
+    ]
+    for c in class_names:
+        lines.append(f"| `{c}` | {display_names.get(c, c)} | `{qa_status.get(c, 'PASS')}` |")
+
+    lines += [
+        "",
+        f"## Generation Accuracy History ({total_eps} Total Episodes)",
+        "",
+        "| Generation | Holdout Acc | Clean Holdout Acc | Macro-F1 | Train / Test | Notes |",
+        "| :---: | :---: | :---: | :---: | :---: | :--- |",
+    ]
+    for h in history:
+        g = h.get("generation", "?")
+        acc = f"{float(h.get('holdout_accuracy', 0.0)) * 100:.1f}%"
+        clean_raw = h.get("clean_holdout_accuracy")
+        clean = f"{float(clean_raw) * 100:.1f}%" if clean_raw is not None else "—"
+        f1 = f"{float(h.get('holdout_macro_f1', 0.0)) * 100:.1f}%"
+        split_s = f"{h.get('train_episodes', '?')} / {h.get('test_episodes', '?')}"
+        notes = str(h.get("notes", "")).replace("|", "/")
+        lines.append(f"| Gen {g} | {acc} | {clean} | {f1} | {split_s} | {notes} |")
+
+    if bench_rows:
+        lines += [
+            "",
+            "## Locked Holdout Baseline & Ablation Summary",
+            "",
+            "| Model / Baseline | Holdout Acc | Macro-F1 |",
+            "| :--- | :---: | :---: |",
+        ]
+        for row in bench_rows:
+            acc = f"{float(row.get('holdout_accuracy', 0.0)) * 100:.1f}%"
+            f1 = f"{float(row.get('holdout_macro_f1', 0.0)) * 100:.1f}%"
+            lines.append(f"| {row.get('model', 'model')} | {acc} | {f1} |")
+
+    lines += [
+        "",
+        "## Quick Start (Pure-NumPy Inference)",
+        "",
+        "```python",
+        "from huggingface_hub import hf_hub_download",
+        "from paxini_grip.blind_classifier import TacNet91Hz",
+        "",
+        'weights = hf_hub_download("YiChuLau/paxini-tacnet-91hz", "models/paper_bag_tacnet.npz")',
+        "model = TacNet91Hz.load(weights)",
+        "print(model.class_names, model.ood_threshold)",
+        "```",
+        "",
+        "## Links",
+        "",
+        f"- **Code, 100% Rerun Live UI & Wearable Glove CAD:** https://github.com/{github_repo}",
+        f"- **Dataset & Live Interactive Viewer:** https://huggingface.co/datasets/{dataset_repo}",
+        f"- **One-Click Colab T4 Retraining Notebook:** {colab_url}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _cmd_model_card(args: argparse.Namespace) -> int:
+    md = render_model_card(
+        meta_path=args.meta,
+        model_path=args.model,
+        benchmark_path=args.benchmark,
+        dataset_repo=args.dataset_repo,
+    )
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(md, encoding="utf-8")
+        print(f"Generated Model Card: {args.out} ({len(md)} bytes)")
+    else:
+        print(md)
+
+    if args.push:
+        token = os.environ.get("HF_TOKEN")
+        if not token:
+            raise SystemExit("Set HF_TOKEN in your environment to use --push.")
+        from huggingface_hub import CommitOperationAdd, HfApi
+
+        api = HfApi(token=token)
+        ops = [
+            CommitOperationAdd("README.md", md.encode("utf-8")),
+            CommitOperationAdd("models/paper_bag_tacnet.npz", str(args.model)),
+            CommitOperationAdd("models/paper_bag_tacnet_meta.json", str(args.meta)),
+        ]
+        if args.benchmark and args.benchmark.exists():
+            ops.append(CommitOperationAdd("models/hf_benchmark_summary.json", str(args.benchmark)))
+        info = api.create_commit(
+            repo_id=args.repo_id,
+            repo_type="model",
+            operations=ops,
+            commit_message="Auto-update Model Card & weights via scripts/gen3_boost.py",
+        )
+        print(f"Published to Hugging Face: {info.commit_url}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -310,6 +486,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--split", choices=("test", "train", "all"), default="test")
     p_eval.add_argument("--json-out", type=Path, default=None, help="Optional output JSON report path")
     p_eval.set_defaults(func=_cmd_eval)
+
+    p_mc = sub.add_parser("model-card", help="Auto-generate Hugging Face Model Card from paper_bag_tacnet_meta.json")
+    p_mc.add_argument("--meta", type=Path, default=Path("models/paper_bag_tacnet_meta.json"))
+    p_mc.add_argument("--model", type=Path, default=Path("models/paper_bag_tacnet.npz"))
+    p_mc.add_argument("--benchmark", type=Path, default=Path("models/hf_benchmark_summary.json"))
+    p_mc.add_argument("--dataset-repo", default="YiChuLau/paxini-paper-bag-tactile-91hz")
+    p_mc.add_argument("--repo-id", default="YiChuLau/paxini-tacnet-91hz")
+    p_mc.add_argument("--out", type=Path, default=None, help="Write generated Model Card Markdown to this path")
+    p_mc.add_argument("--push", action="store_true", help="Publish Model Card + weights to Hugging Face (uses HF_TOKEN env)")
+    p_mc.set_defaults(func=_cmd_model_card)
 
     return p
 

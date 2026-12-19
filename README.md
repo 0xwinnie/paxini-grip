@@ -6,6 +6,7 @@ Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **
 
 - **Hugging Face Model:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) (`39 KB` Gen-2 collector-invariant NumPy weights + benchmark results)
 - **Hugging Face Dataset:** [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) (`391` real multi-collector 91 Hz GEN4 episodes across 7 classes)
+- **Colab T4 Trainer:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb)
 
 ---
 
@@ -157,6 +158,9 @@ paxini-grip replay-dataset data/datasets/pretzel_vs_fake --spawn
 
 # Evaluate models/paper_bag_tacnet.npz offline accuracy & latency on any exported zip
 .venv/bin/python scripts/gen3_boost.py eval --model models/paper_bag_tacnet.npz --bundle data/exports/paper_bag_gen3.zip
+
+# Auto-generate (and optionally --push) the Hugging Face Model Card from paper_bag_tacnet_meta.json
+.venv/bin/python scripts/gen3_boost.py model-card --out /tmp/MODEL_CARD.md
 ```
 
 ### 7. Mandatory Repo Policy & Test Verification

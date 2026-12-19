@@ -274,11 +274,12 @@ def stream_auto_push_resilient(
     board,
     *,
     config=None,
+    duration: Optional[float] = None,
     per_frame_timeout: float = 0.5,
 ):
     """Stream GEN4/GEN3 auto-push frames even if one fingertip reports a health flag (e.g. 0x17).
 
-    Delegates to ``board.stream_auto_push(config=config)`` on healthy boards. In ``paxini-sdk``,
+    Delegates to ``board.stream_auto_push(config=config, ...)`` on healthy boards. In ``paxini-sdk``,
     ``enable_auto_push()`` inspects the *first* streaming ``AA 56`` frame and raises
     ``DeviceError("auto-push reg write failed, code 0x..")`` whenever ``error_code != 0``
     (for instance, if a single fingertip FPC cable is loose or pegged at 25.5 N saturation).
@@ -293,8 +294,12 @@ def stream_auto_push_resilient(
         config = board.read_auto_push_config()
 
     yielded_any = False
+    start_t = time.monotonic()
+    stream_kwargs = {"config": config}
+    if duration is not None:
+        stream_kwargs["duration"] = duration
     try:
-        for frame in board.stream_auto_push(config=config):
+        for frame in board.stream_auto_push(**stream_kwargs):
             yielded_any = True
             yield frame
         return
@@ -326,6 +331,8 @@ def stream_auto_push_resilient(
 
     try:
         while True:
+            if duration is not None and (time.monotonic() - start_t) >= duration:
+                return
             try:
                 raw = board.transport.read_auto_push_frame(timeout=per_frame_timeout)
             except PaxiniTimeoutError:
@@ -394,7 +401,7 @@ class PaxiniSensorReader(_ThreadedReader):
         return self
 
     def _run(self):
-        gen = self.board.stream_auto_push(config=self.config)
+        gen = stream_auto_push_resilient(self.board, config=self.config)
         try:
             for frame in gen:
                 if self._stop.is_set():

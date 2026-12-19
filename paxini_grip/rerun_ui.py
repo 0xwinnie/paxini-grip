@@ -568,10 +568,12 @@ def run_live(
         latest_verdict: Optional[Dict[str, object]] = None
         last_ui_t = 0.0
 
+        from .sensor import stream_auto_push_resilient
+
         t0 = time.monotonic()
         total_frames = 0
         try:
-            for frame in hand.stream_auto_push(duration=duration, config=auto_cfg):
+            for frame in stream_auto_push_resilient(hand, config=auto_cfg, duration=duration):
                 t_now = time.monotonic() - t0
                 rr.set_time("session_s", duration=t_now)
 

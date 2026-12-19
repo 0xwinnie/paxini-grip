@@ -254,7 +254,16 @@ class _BoardWorker:
         if last_err is not None and not self._stop.is_set():
             self.error = last_err
 
-    def snapshot(self) -> Tuple[int, Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]:
+    def snapshot(
+        self,
+        *,
+        raise_on_error: bool = True,
+    ) -> Tuple[int, Dict[str, Tuple[float, float, float]], Dict[str, List[Tuple[int, int, int]]]]:
+        if raise_on_error and self.error is not None:
+            raise RuntimeError(
+                f"Paxini board {self.port} stopped streaming: {self.error}\n"
+                "Unplug & replug the Paxini USB cable for 2 seconds and retry."
+            ) from self.error
         with self._lock:
             return self._frame_seq, dict(self._latest_forces), dict(self._latest_dist)
 

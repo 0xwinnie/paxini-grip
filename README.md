@@ -4,6 +4,9 @@
 
 Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **100% in Rerun (`rerun-sdk`)**, and powered by a **Two-Tier Recursive `TacNet-91Hz`** model that gets smarter on every confirmed press and can learn a brand-new mystery object live in **3 touches**.
 
+- **Hugging Face Model:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) (`39 KB` Gen-2 collector-invariant NumPy weights + benchmark results)
+- **Hugging Face Dataset:** [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) (`391` real multi-collector 91 Hz GEN4 episodes across 7 classes)
+
 ---
 
 ## Why The Paper Bag Challenge?

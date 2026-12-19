@@ -85,6 +85,7 @@ from .voxel_map import (
     evaluate_force_guard,
     extract_finger_touch_features,
     finger_anatomical_offsets,
+    is_fingertip_contact,
     load_bread_gate,
     load_profiles,
     save_bread_gate,
@@ -889,9 +890,15 @@ def _collect_n_real_touches(
             _, forces, dist = snaps[w.board_idx]
             fx, fy, fz = forces.get(raw_mod, (0.0, 0.0, 0.0))
             pts = dist.get(raw_mod, [])
-            max_lsb = max((p[2] for p in pts), default=0)
             # Require real touch (> threshold_n) and cleanly distinguish release
-            if (fz >= threshold_n) or (max_lsb >= threshold_lsb):
+            if is_fingertip_contact(
+                fz,
+                pts,
+                threshold_n=threshold_n,
+                threshold_lsb=threshold_lsb,
+                holding=in_contact,
+                relaxed=True,
+            ):
                 active.append(name)
 
         if active:
@@ -1593,11 +1600,16 @@ def run_mapper(
                         name, raw_fx, raw_fy, raw_fz, t_now, in_contact=in_contact
                     )
                     pts = dist.get(raw_mod, [])
-                    n_hot = sum(1 for p in pts if p[2] >= threshold_lsb)
 
-                    # Require real multi-taxel dome contact (n_hot >= 2) so side-housing / glove-flex
+                    # Require real multi-taxel dome contact so side-housing / glove-flex
                     # cable tension (0/85 active taxels) NEVER creates phantom area=0 mm² stale grasps!
-                    is_active = (fz >= threshold_n) and (n_hot >= 2)
+                    is_active = is_fingertip_contact(
+                        fz,
+                        pts,
+                        threshold_n=threshold_n,
+                        threshold_lsb=threshold_lsb,
+                        holding=was_active[name],
+                    )
                     if is_active:
                         currently_active.append(name)
 

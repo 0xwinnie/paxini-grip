@@ -50,7 +50,7 @@ from .vision_vlm import (
     load_gemini_api_key,
     load_gemini_model,
 )
-from .voxel_map import AutoTareTracker
+from .voxel_map import AutoTareTracker, is_fingertip_contact
 
 try:
     import cv2
@@ -791,15 +791,14 @@ def _save_captured_episode(
 
 def _collect_contact(fz, points, threshold_n, threshold_lsb, holding, allow_bag_wall):
     """Require local pressure for GEN4 collection, even when the strap loads Fz."""
-    if fz < threshold_n:
-        return False
-    z = [point[2] for point in points]
-    hot = sum(value >= threshold_lsb for value in z)
-    if allow_bag_wall:
-        return hot >= 1 or sum(value >= 1 for value in z) >= 4 or fz >= 0.70
-    # A weak, broad offset can survive release. Require a higher local peak
-    # to start than to continue, and never start on resultant force alone.
-    return hot >= 2 and max(z) >= threshold_lsb + (0 if holding else 1)
+    return is_fingertip_contact(
+        fz,
+        points,
+        threshold_n=threshold_n,
+        threshold_lsb=threshold_lsb,
+        holding=holding,
+        relaxed=allow_bag_wall,
+    )
 
 
 _COLLECT_LIMIT_S = 4.5
@@ -1591,9 +1590,14 @@ def run_paper_bag_challenge(
                     pts = dist.get(raw_mod, [])
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
-                    n_hot = sum(1 for p in pts if p[2] >= threshold_lsb)
-                    n_any = sum(1 for p in pts if p[2] >= 1)
-                    is_active = (fz >= threshold_n) and (n_hot >= 2 or n_any >= 4 or fz >= 0.70)
+                    is_active = is_fingertip_contact(
+                        fz,
+                        pts,
+                        threshold_n=threshold_n,
+                        threshold_lsb=threshold_lsb,
+                        holding=was_active[name],
+                        relaxed=True,
+                    )
                     if is_active:
                         currently_active.append(name)
                         tick_fz_sum += fz

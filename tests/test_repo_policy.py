@@ -58,3 +58,34 @@ def test_board_worker_snapshot_fails_fast_on_stream_error():
         w.snapshot()
     seq, forces, dist = w.snapshot(raise_on_error=False)
     assert seq == 0 and forces == {} and dist == {}
+
+
+def test_single_contact_detector_invariant_passes_and_catches_inline_formula(tmp_path):
+    mod = _load_verifier()
+    assert mod.check_single_contact_detector_invariant(REPO_ROOT) == []
+
+    # Proof: fails on a real past mistake (inline is_active or if (fz >= ...))
+    bad_pkg = tmp_path / "paxini_grip"
+    bad_pkg.mkdir()
+    (bad_pkg / "drifting_runner.py").write_text(
+        "def step(fz, threshold_n, max_lsb, threshold_lsb):\n"
+        "    is_active = (fz >= threshold_n) or (max_lsb >= threshold_lsb)\n"
+        "    if (fz >= threshold_n) or (max_lsb >= threshold_lsb):\n"
+        "        return True\n"
+        "    return is_active\n",
+        encoding="utf-8",
+    )
+    errs = mod.check_single_contact_detector_invariant(tmp_path)
+    assert len(errs) == 2
+    assert all("is_fingertip_contact" in e for e in errs)
+
+
+def test_canonical_is_fingertip_contact_modes():
+    from paxini_grip.voxel_map import is_fingertip_contact
+
+    assert not is_fingertip_contact(1.5, [(0, 0, 2)] * 85, holding=True, relaxed=False)
+    assert is_fingertip_contact(1.5, [(0, 0, 2)] * 85, holding=True, relaxed=True)
+    assert not is_fingertip_contact(1.0, [(0, 0, 3), (0, 0, 3)], holding=False, relaxed=False)
+    assert is_fingertip_contact(1.0, [(0, 0, 3), (0, 0, 3)], holding=True, relaxed=False)
+    assert is_fingertip_contact(1.0, [(0, 0, 4), (0, 0, 3)], holding=False, relaxed=False)
+    assert not is_fingertip_contact(0.1, [(0, 0, 9), (0, 0, 9)], holding=True, relaxed=True)

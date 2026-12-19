@@ -28,6 +28,37 @@ import numpy as np
 
 from .features import count_drops
 
+
+def is_fingertip_contact(
+    fz: float,
+    points: Sequence[Tuple[int, int, int]],
+    *,
+    threshold_n: float = 0.35,
+    threshold_lsb: int = 3,
+    holding: bool = False,
+    relaxed: bool = False,
+) -> bool:
+    """Canonical GEN4 85-taxel fingertip contact detector (single source of truth).
+
+    Strict mode (default, ``relaxed=False``):
+      - Requires ``fz >= threshold_n`` so single-taxel electrical spikes at 0 N never trigger.
+      - Requires at least 2 active taxels (``z >= threshold_lsb``) and a local onset peak
+        ``max(z) >= threshold_lsb + 1`` (or ``>= threshold_lsb`` while ``holding=True``) so
+        residual glove-strap tension or broad offsets never create phantom grasps.
+
+    Relaxed mode (``relaxed=True``):
+      - Used for bag-wall grazing, live paper-bag inference, or light visualization where
+        ``fz >= threshold_n`` paired with ``hot >= 1``, ``n_any >= 4``, or ``fz >= 0.70``
+        counts as contact.
+    """
+    if fz < threshold_n:
+        return False
+    z = [int(p[2]) for p in points]
+    hot = sum(1 for v in z if v >= threshold_lsb)
+    if relaxed:
+        return hot >= 1 or sum(1 for v in z if v >= 1) >= 4 or fz >= 0.70
+    return hot >= 2 and max(z, default=0) >= threshold_lsb + (0 if holding else 1)
+
 STATE_COLORS: Dict[str, Tuple[int, int, int]] = {
     "unexplored": (58, 68, 82),
     "fresh_crispy": (46, 204, 113),      # emerald green: crisp crackle + airy spring

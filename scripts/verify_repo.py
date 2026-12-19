@@ -200,6 +200,28 @@ def check_stream_gateway_invariant(root: Path = REPO_ROOT) -> List[str]:
     return errors
 
 
+def check_single_contact_detector_invariant(root: Path = REPO_ROOT) -> List[str]:
+    """Prevent duplicated/drifting fingertip contact-onset formulas across live runners.
+
+    All live fingertip contact detection must call
+    ``paxini_grip.voxel_map.is_fingertip_contact(...)`` instead of inline ``is_active = (fz >= ...)``.
+    """
+    errors: List[str] = []
+    pat = re.compile(r"(\bis_active\s*=|\bif)\s*\(\s*fz\s*>=")
+    for p in _iter_py_files(root, ("paxini_grip",)):
+        rel = p.relative_to(root).as_posix()
+        if rel == "paxini_grip/voxel_map.py":
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
+            if pat.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: inline fingertip contact formula `{line.strip()}` is forbidden — "
+                    "call `paxini_grip.voxel_map.is_fingertip_contact(fz, pts, threshold_n=..., "
+                    "threshold_lsb=..., holding=...)` instead"
+                )
+    return errors
+
+
 def check_syntax_and_cli(root: Path = REPO_ROOT) -> List[str]:
     """Compile all Python files and verify CLI --help invocations."""
     errors: List[str] = []
@@ -227,7 +249,11 @@ def main(argv: List[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     print("[1/3] Checking Rerun-only visualization & hardware-viewer policies ...")
-    policy_errors = check_rerun_only_policy(REPO_ROOT) + check_stream_gateway_invariant(REPO_ROOT)
+    policy_errors = (
+        check_rerun_only_policy(REPO_ROOT)
+        + check_stream_gateway_invariant(REPO_ROOT)
+        + check_single_contact_detector_invariant(REPO_ROOT)
+    )
     if policy_errors:
         for e in policy_errors:
             print(f"  FAIL: {e}")

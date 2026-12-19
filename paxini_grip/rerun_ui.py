@@ -32,6 +32,7 @@ import numpy as np
 from .config import FINGERTIP_AREA_M2, FORCE_LSB_N
 from .features import count_drops, factory_qa_verdict
 from .sensor import detect_paxini_port
+from .voxel_map import is_fingertip_contact
 
 
 def _import_rerun():
@@ -584,9 +585,15 @@ def run_live(
                 for name, slug in finger_specs:
                     fx, fy, fz = forces_n.get(name, (0.0, 0.0, 0.0))
                     pts = distributed.get(name, [])
-                    max_lsb = max((p[2] for p in pts), default=0)
 
-                    is_active = (fz >= threshold_n) or (max_lsb >= threshold_lsb)
+                    is_active = is_fingertip_contact(
+                        fz,
+                        pts,
+                        threshold_n=threshold_n,
+                        threshold_lsb=threshold_lsb,
+                        holding=was_active[name],
+                        relaxed=True,
+                    )
                     if is_active:
                         currently_active.append(name)
 

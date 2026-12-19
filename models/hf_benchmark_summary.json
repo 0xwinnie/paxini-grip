@@ -1,17 +1,60 @@
 [
   {
-    "model": "1-Axis Load Cell (Fz)",
+    "model": "Camera / VLM (inside paper bag)",
+    "size": "—",
+    "holdout_accuracy": 0.0,
+    "holdout_macro_f1": 0.0,
+    "latency_ms": "~1,200 ms"
+  },
+  {
+    "model": "1-Axis Load Cell (Fz only)",
+    "size": "Baseline",
     "holdout_accuracy": 0.3714,
-    "holdout_macro_f1": 0.266
+    "holdout_macro_f1": 0.266,
+    "latency_ms": "—"
   },
   {
-    "model": "3-Axis Wrench",
+    "model": "3-Axis Resultant Wrench",
+    "size": "Baseline",
     "holdout_accuracy": 0.3619,
-    "holdout_macro_f1": 0.2855
+    "holdout_macro_f1": 0.2855,
+    "latency_ms": "—"
   },
   {
-    "model": "TacNet-91Hz (Scratch)",
+    "model": "amazon/chronos-t5-tiny + Physics",
+    "size": "34 MB",
+    "holdout_accuracy": 0.381,
+    "holdout_macro_f1": 0.2726,
+    "latency_ms": "~15 ms"
+  },
+  {
+    "model": "Prior-Labs/TabPFN-v2-clf",
+    "size": "29 MB",
+    "holdout_accuracy": 0.4857,
+    "holdout_macro_f1": 0.3636,
+    "latency_ms": "6.8 ms"
+  },
+  {
+    "model": "TabPFN-v2 + Chronos-T5-Tiny",
+    "size": "63 MB",
+    "holdout_accuracy": 0.4952,
+    "holdout_macro_f1": 0.3598,
+    "latency_ms": "~22 ms"
+  },
+  {
+    "model": "TacNet-91Hz (Gen 1, Scratch)",
+    "size": "34 KB",
     "holdout_accuracy": 0.5048,
-    "holdout_macro_f1": 0.3749
+    "holdout_macro_f1": 0.3749,
+    "latency_ms": "0.14 ms"
+  },
+  {
+    "model": "TacNet-91Hz (Gen 2 Collector-Invariant)",
+    "size": "38 KB",
+    "holdout_accuracy": 0.4952,
+    "clean_holdout_accuracy": 0.64,
+    "holdout_macro_f1": 0.3487,
+    "clean_holdout_macro_f1": 0.429,
+    "latency_ms": "0.14 ms"
   }
 ]

@@ -4,7 +4,7 @@
 
 Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **100% in Rerun (`rerun-sdk`)**, and powered by a **Two-Tier Recursive `TacNet-91Hz`** model that gets smarter on every confirmed press and can learn a brand-new mystery object live in **3 touches**.
 
-- **Hugging Face Model:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) (`39 KB` Gen-2 collector-invariant NumPy weights + benchmark results)
+- **Hugging Face Model & Card:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) ([models/MODEL_CARD.md](models/MODEL_CARD.md) · `38 KB` Gen-2 collector-invariant NumPy weights + full HF benchmark)
 - **Hugging Face Dataset:** [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) (`391` real multi-collector 91 Hz GEN4 episodes across 7 classes)
 - **Colab T4 Trainer:** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb)
 
@@ -239,7 +239,8 @@ paxini-grip/
 │   ├── train_paper_bag_joint_gen2.ipynb  # 391-ep 7-class joint trainer + HF TabPFN-v2 / Chronos benchmark + parity export
 │   └── train_paper_bag_tacnet.ipynb      # Single-bundle Colab T4 GPU trainer + RGB keyframe gallery
 ├── models/
-│   ├── paper_bag_tacnet.npz              # Trained Gen-2 7-class collector-invariant pure-NumPy weights (34 KB)
+│   ├── MODEL_CARD.md                     # Auto-generated Hugging Face Model Card (synced to YiChuLau/paxini-tacnet-91hz)
+│   ├── paper_bag_tacnet.npz              # Trained Gen-2 7-class collector-invariant pure-NumPy weights (38 KB)
 │   ├── paper_bag_tacnet_meta.json        # Class map, spoken templates, accuracy history & ablation metrics
 │   └── hf_benchmark_summary.json         # TacNet-91Hz vs Hugging Face TabPFN-v2 & Amazon Chronos benchmark
 ├── docs/

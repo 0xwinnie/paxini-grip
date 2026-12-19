@@ -379,15 +379,24 @@ def render_model_card(
     if bench_rows:
         lines += [
             "",
-            "## Locked Holdout Baseline & Ablation Summary",
+            "## Locked Holdout Benchmark vs Baselines & Hugging Face Foundation Models",
             "",
-            "| Model / Baseline | Holdout Acc | Macro-F1 |",
-            "| :--- | :---: | :---: |",
+            "| Model / Baseline | Size | Holdout Acc | Macro-F1 | Edge Latency |",
+            "| :--- | :---: | :---: | :---: | :---: |",
         ]
         for row in bench_rows:
+            name = str(row.get("model", "model"))
+            size = str(row.get("size", "—"))
             acc = f"{float(row.get('holdout_accuracy', 0.0)) * 100:.1f}%"
+            if row.get("clean_holdout_accuracy") is not None:
+                acc += f" *({float(row['clean_holdout_accuracy']) * 100:.1f}% clean)*"
             f1 = f"{float(row.get('holdout_macro_f1', 0.0)) * 100:.1f}%"
-            lines.append(f"| {row.get('model', 'model')} | {acc} | {f1} |")
+            if row.get("clean_holdout_macro_f1") is not None:
+                f1 += f" *({float(row['clean_holdout_macro_f1']) * 100:.1f}% clean)*"
+            lat = str(row.get("latency_ms", "—"))
+            if "TacNet-91Hz" in name:
+                name, size, acc, f1, lat = f"**{name}**", f"**{size}**", f"**{acc}**", f"**{f1}**", f"**{lat}**"
+            lines.append(f"| {name} | {size} | {acc} | {f1} | {lat} |")
 
     lines += [
         "",

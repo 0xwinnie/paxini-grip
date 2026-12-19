@@ -141,11 +141,23 @@ Run **[notebooks/train_paper_bag_joint_gen2.ipynb](notebooks/train_paper_bag_joi
 paxini-grip replay-dataset data/datasets/pretzel_vs_fake --spawn
 ```
 
-### 6. Mandatory Repo Policy & Test Verification
+### 6. Gen-3 Boost & Offline Holdout Evaluation
+```bash
+# Audit thin-class gaps (stale_baguette, water_bottle, pretzel)
+.venv/bin/python scripts/gen3_boost.py plan
+
+# Run guided 3-item hardware boost (~5-10 min on PaXini GEN4 glove)
+.venv/bin/python scripts/gen3_boost.py collect --out data/datasets/paper_bag_gen3 --calibrate --audio
+
+# Evaluate models/paper_bag_tacnet.npz offline accuracy & latency on any exported zip
+.venv/bin/python scripts/gen3_boost.py eval --model models/paper_bag_tacnet.npz --bundle data/exports/paper_bag_gen3.zip
+```
+
+### 7. Mandatory Repo Policy & Test Verification
 ```bash
 .venv/bin/python scripts/verify_repo.py
 ```
-Enforces the **100% Rerun-only visualization policy** (zero Streamlit/Gradio/Plotly/Matplotlib in `paxini_grip/`), **no mock mode in live viewers**, Python syntax & CLI `--help` checks, and the full `pytest` suite (`164` tests).
+Enforces the **100% Rerun-only visualization policy** (zero Streamlit/Gradio/Plotly/Matplotlib in `paxini_grip/`), **no mock mode in live Rerun runners**, single GEN4 stream gateway & contact detector invariants, notebook AST/weight-key/secret linting, dynamic CLI `--help` checks across all 26 subcommands, and the full `pytest` suite (`172` tests).
 
 ---
 
@@ -183,11 +195,14 @@ paxini-grip/
 ├── docs/
 │   └── paper_bag_challenge_guide.md      # 20-min collection guide, Gen 1->2->3 loop & 90-second stage choreography
 ├── scripts/
-│   └── verify_repo.py                    # Mandatory Rerun-only policy linter, syntax/CLI check & pytest gate
+│   ├── gen3_boost.py                     # Guided 3-item Gen-3 hardware boost, Colab zip packager & offline evaluator
+│   ├── build_dexumi_stl.py               # Blender parametric CAD builder for 3D-printable PAXINI-DexUMI glove mounts
+│   └── verify_repo.py                    # Mandatory Rerun-only policy linter, invariants, syntax/CLI check & pytest gate
+├── cad/paxini_dexumi/                    # 3D-printable STLs + EEVEE preview for dorsal hub, linkages & fingertip caps
 ├── tests/
 │   ├── test_blind_classifier.py          # 22 unit/integration tests for TacNet-91Hz, OOD, Tier-1/2 & notebook parity
 │   ├── test_collect_release.py           # Contact onset/hold hysteresis & no-tare regression tests
-│   └── test_*.py                         # Full SDK, press-rig, bakery QA & repo policy test suite (164 tests)
+│   └── test_*.py                         # Full SDK, press-rig, bakery QA & repo policy test suite (172 tests)
 └── firmware/, hardware/, resources/      # Legacy Arduino/ESP32 press-rig firmware, schematics & bakery science references
 ```
 

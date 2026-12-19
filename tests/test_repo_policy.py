@@ -151,3 +151,23 @@ def test_cli_build_parser_covers_all_subcommands():
     names = set(subs[0].choices.keys())
     for required in ("viewer", "map", "replay", "calibrate-gate", "collect-bag", "challenge", "export-colab"):
         assert required in names, f"Missing CLI subcommand {required!r}"
+
+
+def test_water_bottle_qa_status_is_non_bread_and_gen3_boost_cli_valid():
+    import json
+    from paxini_grip.blind_classifier import DEFAULT_QA_STATUS_MAP
+
+    assert DEFAULT_QA_STATUS_MAP["water_bottle"] == "NON-BREAD"
+    assert DEFAULT_QA_STATUS_MAP["fake_foam"] == "DECOY"
+
+    meta_path = REPO_ROOT / "models" / "paper_bag_tacnet_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["qa_status_map"]["water_bottle"] == "NON-BREAD"
+
+    spec = importlib.util.spec_from_file_location("gen3_boost", REPO_ROOT / "scripts" / "gen3_boost.py")
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    parser = mod.build_parser()
+    assert "plan" in parser.format_help()
+    assert len(mod.GEN3_BOOST_TARGETS) == 3

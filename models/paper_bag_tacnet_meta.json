@@ -26,7 +26,7 @@
     "fresh_soft_bun": "PASS",
     "fake_foam": "DECOY",
     "pretzel": "PASS",
-    "water_bottle": "PASS"
+    "water_bottle": "NON-BREAD"
   },
   "spoken_templates": {
     "flaky_croissant": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {crackle_drops:.0f} loading crackle drops and {compliance:.0f} compliance.",
@@ -34,8 +34,8 @@
     "stale_baguette": "{display_name}! {confidence_pct:.0f} percent sure \u2014 rigid crust, {compliance:.0f} compliance, zero micro-fractures.",
     "fresh_soft_bun": "{display_name}! {confidence_pct:.0f} percent sure \u2014 soft {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
     "fake_foam": "Decoy detected! {display_name}! {confidence_pct:.0f} percent sure \u2014 synthetic {springback:.0f} percent bounce with zero crust crackle.",
-    "pretzel": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
-    "water_bottle": "{display_name}! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent spring-back."
+    "pretzel": "{display_name}! {confidence_pct:.0f} percent sure \u2014 chewy lye crust, {compliance:.0f} compliance and {springback:.0f} percent spring-back.",
+    "water_bottle": "Non-bread object detected! {display_name}! {confidence_pct:.0f} percent sure \u2014 rigid smooth shell, {compliance:.0f} compliance, zero bread texture."
   },
   "total_episodes": 391,
   "holdout_accuracy": 0.4952,

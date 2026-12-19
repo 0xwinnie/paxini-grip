@@ -67,6 +67,8 @@ DEFAULT_DISPLAY_NAMES: Dict[str, str] = {
     "stale_baguette": "Stale Hard Baguette",
     "fresh_soft_bun": "Fresh Soft Bun",
     "fake_foam": "Fake Foam Decoy",
+    "pretzel": "Pretzel",
+    "water_bottle": "Water Bottle",
 }
 
 DEFAULT_QA_STATUS_MAP: Dict[str, str] = {
@@ -75,6 +77,8 @@ DEFAULT_QA_STATUS_MAP: Dict[str, str] = {
     "stale_baguette": "REJECT",
     "fresh_soft_bun": "PASS",
     "fake_foam": "DECOY",
+    "pretzel": "PASS",
+    "water_bottle": "NON-BREAD",
 }
 
 DEFAULT_SPOKEN_TEMPLATES: Dict[str, str] = {
@@ -97,6 +101,14 @@ DEFAULT_SPOKEN_TEMPLATES: Dict[str, str] = {
     "fake_foam": (
         "Decoy detected! {display_name}! {confidence_pct:.0f} percent sure — "
         "synthetic {springback:.0f} percent bounce with zero crust crackle."
+    ),
+    "pretzel": (
+        "{display_name}! {confidence_pct:.0f} percent sure — "
+        "chewy lye crust, {compliance:.0f} compliance and {springback:.0f} percent spring-back."
+    ),
+    "water_bottle": (
+        "Non-bread object detected! {display_name}! {confidence_pct:.0f} percent sure — "
+        "rigid smooth shell, {compliance:.0f} compliance, zero bread texture."
     ),
 }
 

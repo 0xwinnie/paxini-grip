@@ -13,7 +13,7 @@ tags:
 library_name: numpy
 ---
 
-# TacNet-91Hz (Gen 2) — Blindfolded Tactile Bread & Material Classifier (`38 KB`, `0.26 ms`)
+# TacNet-91Hz (Gen 3) — Blindfolded Tactile Bread & Material Classifier (`38 KB`, `0.26 ms`)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb)
 
@@ -26,7 +26,7 @@ A lightweight, **zero-PyTorch-dependency pure-NumPy** two-branch neural architec
 - **Branch A (Physics MLP):** 28 scale-invariant material features (Yuan 5-stage loading compliance, loading-phase-only `0..argmax(Fz)` crust micro-fracture drops + 15–45 Hz crackle FFT, viscoelastic hysteresis, spring-back, relaxation, tangential shear ratio μ, and 85-taxel dome roughness/CV).
 - **Collector-Invariant Masked Features:** `rise_time_s, duration_s, active_finger_count`
 - **Branch B (91 Hz 1D-CNN):** `Conv1d(6→24, k=5) → ReLU → Conv1d(24→32, k=3) → ReLU → [GlobalAvgPool, GlobalMaxPool]` over `(6, 64)` peak-normalized temporal waveforms.
-- **Calibration & OOD Gate:** Temperature `T = 1.74`, Mahalanobis OOD threshold `d = 9.12`, plus `< 5 ms` **3-touch live new-object enrollment** on CPU.
+- **Calibration & OOD Gate:** Temperature `T = 0.70`, Mahalanobis OOD threshold `d = 10.00`, plus `< 5 ms` **3-touch live new-object enrollment** on CPU.
 
 ## Supported Classes (7 + `UNKNOWN` OOD)
 
@@ -46,6 +46,7 @@ A lightweight, **zero-PyTorch-dependency pure-NumPy** two-branch neural architec
 | :---: | :---: | :---: | :---: | :---: | :--- |
 | Gen 1 | 48.6% | — | 41.9% | 286 / 105 |  |
 | Gen 2 | 49.5% | 64.0% | 34.9% | 286 / 105 | Collector-invariant feature masking + label smoothing (0.08) + dropout (0.38) |
+| Gen 3 | 47.6% | 62.7% | 34.2% | 286 / 105 | Symmetric loop hysteresis + 6% crackle prominence + +-8 sigma spike guard + hybrid-distilled 38KB student (76.7% Winnie, 15/15 croissant, crisp T=0.70 calibration) |
 
 ## Locked Holdout Benchmark vs Baselines & Hugging Face Foundation Models
 
@@ -59,6 +60,7 @@ A lightweight, **zero-PyTorch-dependency pure-NumPy** two-branch neural architec
 | TabPFN-v2 + Chronos-T5-Tiny | 63 MB | 49.5% | 36.0% | ~22 ms |
 | **TacNet-91Hz (Gen 1, Scratch)** | **34 KB** | **50.5%** | **37.5%** | **0.14 ms** |
 | **TacNet-91Hz (Gen 2 Collector-Invariant)** | **38 KB** | **49.5% *(64.0% clean)*** | **34.9% *(42.9% clean)*** | **0.14 ms** |
+| **TacNet-91Hz (Gen 3 Physics-Fixed + Distilled)** | **38 KB** | **47.6% *(62.7% clean)*** | **34.2% *(43.6% clean)*** | **0.14 ms** |
 
 ## Quick Start (Pure-NumPy Inference)
 

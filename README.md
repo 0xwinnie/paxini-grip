@@ -4,7 +4,7 @@
 
 Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **100% in Rerun (`rerun-sdk`)**, and powered by a **Two-Tier Recursive `TacNet-91Hz`** model that gets smarter on every confirmed press and can learn a brand-new mystery object live in **3 touches**.
 
-- **Hugging Face Model & Card:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) ([models/MODEL_CARD.md](models/MODEL_CARD.md) · `38 KB` Gen-2 collector-invariant NumPy weights + full HF benchmark)
+- **Hugging Face Model & Card:** [`YiChuLau/paxini-tacnet-91hz`](https://huggingface.co/YiChuLau/paxini-tacnet-91hz) ([models/MODEL_CARD.md](models/MODEL_CARD.md) · `38 KB` Gen-3 physics-fixed & distilled NumPy weights + full HF benchmark)
 - **Hugging Face Dataset & Live Viewer:** [`YiChuLau/paxini-paper-bag-tactile-91hz`](https://huggingface.co/datasets/YiChuLau/paxini-paper-bag-tactile-91hz) (`391` real multi-collector 91 Hz GEN4 episodes across 7 classes)
 - **Colab T4 Trainer (Public Auto-Fetch):** [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb)
 
@@ -59,7 +59,7 @@ flowchart LR
 
 ## What It Detects (Bread Types, Non-Bread Decoys & Unknown Objects)
 
-The current **Gen-2 Collector-Invariant `TacNet-91Hz`** model ([models/paper_bag_tacnet.npz](models/paper_bag_tacnet.npz), `34 KB`) is trained on **391 real multi-collector GEN4 episodes** across **7 classes** + open-set OOD rejection:
+The current **Gen-3 Physics-Fixed & Hybrid-Distilled `TacNet-91Hz`** model ([models/paper_bag_tacnet.npz](models/paper_bag_tacnet.npz), `38 KB`) is trained on **391 real multi-collector GEN4 episodes** across **7 classes** + open-set OOD rejection (`76.7%` Winnie unseen-specimen holdout with **`15/15` flaky croissant**, `62.7%` clean holdout, `0.14 ms` CPU latency):
 
 | Class | Category | Key Tactile Signature | Live Verdict |
 | :--- | :--- | :--- | :---: |

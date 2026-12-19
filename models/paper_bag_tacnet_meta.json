@@ -1,6 +1,6 @@
 {
   "schema": "paxini_tacnet91_v1",
-  "model_generation": 2,
+  "model_generation": 3,
   "class_names": [
     "flaky_croissant",
     "raw_dough",
@@ -38,7 +38,7 @@
     "water_bottle": "Non-bread object detected! {display_name}! {confidence_pct:.0f} percent sure \u2014 rigid smooth shell, {compliance:.0f} compliance, zero bread texture."
   },
   "total_episodes": 391,
-  "holdout_accuracy": 0.4952,
+  "holdout_accuracy": 0.4762,
   "accuracy_history": [
     {
       "generation": 1,
@@ -60,6 +60,18 @@
       "test_episodes": 105,
       "notes": "Collector-invariant feature masking + label smoothing (0.08) + dropout (0.38)",
       "timestamp_utc": "2026-12-18T17:55:41+00:00"
+    },
+    {
+      "generation": 3,
+      "holdout_accuracy": 0.4762,
+      "clean_holdout_accuracy": 0.6267,
+      "winnie_holdout_accuracy": 0.7667,
+      "holdout_macro_f1": 0.3423,
+      "total_episodes": 391,
+      "train_episodes": 286,
+      "test_episodes": 105,
+      "notes": "Symmetric loop hysteresis + 6% crackle prominence + +-8 sigma spike guard + hybrid-distilled 38KB student (76.7% Winnie, 15/15 croissant, crisp T=0.70 calibration)",
+      "timestamp_utc": "2026-12-19T17:38:27+00:00"
     }
   ],
   "ablation": {
@@ -81,7 +93,7 @@
       "macro_f1": 0.4186
     }
   },
-  "clean_holdout_accuracy_no_dead_finger": 0.64,
+  "clean_holdout_accuracy_no_dead_finger": 0.6267,
   "collector_invariant_masked_features": [
     "rise_time_s",
     "duration_s",
@@ -145,6 +157,16 @@
       "holdout_macro_f1": 0.3487,
       "clean_holdout_macro_f1": 0.429,
       "latency_ms": "0.14 ms"
+    },
+    {
+      "model": "TacNet-91Hz (Gen 3 Physics-Fixed + Distilled)",
+      "size": "38 KB",
+      "holdout_accuracy": 0.4762,
+      "clean_holdout_accuracy": 0.6267,
+      "holdout_macro_f1": 0.3423,
+      "clean_holdout_macro_f1": 0.436,
+      "latency_ms": "0.14 ms"
     }
-  ]
+  ],
+  "winnie_holdout_accuracy": 0.7667
 }

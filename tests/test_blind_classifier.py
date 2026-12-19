@@ -405,11 +405,19 @@ def _reference_tacnet_forward(
     model: TacNet91Hz, x_phys: np.ndarray, x_seq: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Completely independent reference forward pass using scalar loops."""
-    xp = (x_phys.astype(np.float64) - model.phys_mean.astype(np.float64)) / np.maximum(
-        model.phys_std.astype(np.float64), 1e-6
+    xp = np.clip(
+        (x_phys.astype(np.float64) - model.phys_mean.astype(np.float64)) / np.maximum(
+            model.phys_std.astype(np.float64), 1e-6
+        ),
+        -8.0,
+        8.0,
     )
-    xs = (x_seq.astype(np.float64) - model.seq_mean[:, None].astype(np.float64)) / np.maximum(
-        model.seq_std[:, None].astype(np.float64), 1e-6
+    xs = np.clip(
+        (x_seq.astype(np.float64) - model.seq_mean[:, None].astype(np.float64)) / np.maximum(
+            model.seq_std[:, None].astype(np.float64), 1e-6
+        ),
+        -8.0,
+        8.0,
     )
 
     h1 = np.maximum(_reference_conv1d_loop(xs, model.conv1_w, model.conv1_b, padding=2), 0.0)

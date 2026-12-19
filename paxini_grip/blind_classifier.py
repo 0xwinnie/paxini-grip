@@ -604,8 +604,9 @@ def extract_episode_tensors(
         end_idx = min(f_peak_idx, peak_idx)
         load_sig = f_sig[: end_idx + 1]
         f_peak_val = float(load_sig[-1]) if load_sig.size else 0.0
-        # Relative threshold (4% of finger peak, min 0.08N > 1 LSB) preserves scale invariance
-        thr = max(0.08, 0.04 * max(f_peak_val, float(np.max(load_sig)) if load_sig.size else 0.0))
+        # Relative threshold (6% of finger peak, min 0.08N > 1 LSB) rejects hand tremor on foam/buns
+        # while catching real flaky crust micro-fractures and preserving scale invariance
+        thr = max(0.08, 0.06 * max(f_peak_val, float(np.max(load_sig)) if load_sig.size else 0.0))
         if load_sig.size >= 3 and f_peak_val > 0.1:
             drops = count_drops(load_sig, thr)
             drop_counts.append(float(len(drops)))
@@ -633,14 +634,20 @@ def extract_episode_tensors(
         else:
             a_load = 0.0
             a_unload = 0.0
-        if a_load > 1e-5:
-            hysteresis_pct = float(np.clip(100.0 * (1.0 - a_unload / a_load), 0.0, 100.0))
+        if max(a_load, a_unload) > 1e-5:
+            # Symmetric loop dissipation captures viscoelastic hysteresis even when bread wraps
+            # around the fingertip during unloading (a_unload > a_load) instead of clamping to 0%
+            hysteresis_pct = float(
+                np.clip(100.0 * abs(a_load - a_unload) / max(a_load, a_unload), 0.0, 100.0)
+            )
         else:
             # Fallback to normalized-time work ratio when contact area is flat
             a_l_t = abs(_trapz(lf_n, np.linspace(0.0, 1.0, lf_n.size)))
             a_u_t = abs(_trapz(uf_n, np.linspace(0.0, 1.0, uf_n.size)))
-            if a_l_t > 1e-5:
-                hysteresis_pct = float(np.clip(100.0 * (1.0 - a_u_t / a_l_t), 0.0, 100.0))
+            if max(a_l_t, a_u_t) > 1e-5:
+                hysteresis_pct = float(
+                    np.clip(100.0 * abs(a_l_t - a_u_t) / max(a_l_t, a_u_t), 0.0, 100.0)
+                )
     springback_pct = float(np.clip(100.0 - hysteresis_pct, 0.0, 100.0))
 
     # 12: relax_pct (force decay % in plateau/early post-peak window)
@@ -1036,13 +1043,13 @@ class TacNet91Hz:
 
     def standardize_phys(self, x_phys: np.ndarray) -> np.ndarray:
         x = np.nan_to_num(np.asarray(x_phys, dtype=np.float32).reshape(PHYS_FEATURE_DIM), nan=0.0, posinf=0.0, neginf=0.0)
-        return (x - self.phys_mean) / np.maximum(self.phys_std, 1e-6)
+        return np.clip((x - self.phys_mean) / np.maximum(self.phys_std, 1e-6), -8.0, 8.0).astype(np.float32)
 
     def standardize_seq(self, x_seq: np.ndarray) -> np.ndarray:
         x = np.nan_to_num(np.asarray(x_seq, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         if x.shape != (SEQ_CHANNELS, SEQ_LEN):
             raise ValueError(f"Expected x_seq shape {(SEQ_CHANNELS, SEQ_LEN)}, got {x.shape}")
-        return (x - self.seq_mean[:, None]) / np.maximum(self.seq_std[:, None], 1e-6)
+        return np.clip((x - self.seq_mean[:, None]) / np.maximum(self.seq_std[:, None], 1e-6), -8.0, 8.0).astype(np.float32)
 
     def forward(
         self,

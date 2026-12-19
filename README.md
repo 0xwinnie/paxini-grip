@@ -136,6 +136,12 @@ paxini-grip export-colab \
 ```
 Run **[notebooks/train_paper_bag_joint_gen2.ipynb](notebooks/train_paper_bag_joint_gen2.ipynb)** (or [notebooks/train_paper_bag_tacnet.ipynb](notebooks/train_paper_bag_tacnet.ipynb)) on Google Colab T4 GPU, then drop the exported `paper_bag_tacnet.npz` + `paper_bag_tacnet_meta.json` into `models/`.
 
+> **Why use Google Colab T4 GPU when `TacNet-91Hz` is only `38 KB` at inference?**
+> 1. **Zero PyTorch/CUDA bloat on the edge laptop:** Live inference runs in **pure NumPy (`0.26 ms` CPU)** alongside `rerun-sdk` + `paxini-sdk` so the stage laptop stays lightweight, offline-capable, and free of 2 GB PyTorch installs or thermal throttling during 91 Hz streaming.
+> 2. **GPU-backed foundation-model benchmarking & augmentation sweeps:** Tier-2 training runs collector-invariant augmentation sweeps (time-warp, finger-dropout, amplitude jitter), temperature scaling, and Mahalanobis OOD calibration — **plus** head-to-head CUDA benchmarks against Hugging Face `Prior-Labs/TabPFN-v2-clf` and `amazon/chronos-t5-tiny` on the exact same locked holdout split.
+> 3. **Reproducible multi-collector collaboration:** Multiple teammates upload their glove captures to one shared bundle and run the identical pinned Colab notebook, exporting bit-verified (`< 1e-5` PyTorch↔NumPy parity) `.npz` weights and an auditable `paper_bag_tacnet_meta.json` Model Card for every generation (`Gen-1 → Gen-2 → Gen-3`).
+> 4. **Clean Two-Tier Split:** **Tier-1** adapts live on-laptop in `< 5 ms` (no internet needed on stage); **Tier-2** consolidates all accumulated `GOLD` & `2×`-weighted corrections on Colab into the next base checkpoint.
+
 ### 5. Replay Recorded 91 Hz Episodes in Rerun (No Glove Required)
 ```bash
 paxini-grip replay-dataset data/datasets/pretzel_vs_fake --spawn

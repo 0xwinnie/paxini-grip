@@ -89,3 +89,65 @@ def test_canonical_is_fingertip_contact_modes():
     assert is_fingertip_contact(1.0, [(0, 0, 3), (0, 0, 3)], holding=True, relaxed=False)
     assert is_fingertip_contact(1.0, [(0, 0, 4), (0, 0, 3)], holding=False, relaxed=False)
     assert not is_fingertip_contact(0.1, [(0, 0, 9), (0, 0, 9)], holding=True, relaxed=True)
+
+
+def test_hardware_runners_mock_guard_catches_mock_in_challenge_runner(tmp_path):
+    mod = _load_verifier()
+    pkg = tmp_path / "paxini_grip"
+    pkg.mkdir()
+    (pkg / "rerun_ui.py").write_text("import rerun as rr\n", encoding="utf-8")
+    (pkg / "challenge_runner.py").write_text(
+        "def run_mock():\n    return '--mock'\n", encoding="utf-8"
+    )
+    (tmp_path / "pyproject.toml").write_text('dependencies = ["rerun-sdk"]\n', encoding="utf-8")
+    errs = mod.check_rerun_only_policy(tmp_path)
+    assert any("challenge_runner.py" in e and "hardware-only" in e for e in errs)
+
+
+def test_notebooks_and_secrets_invariant_passes_and_catches_real_mistakes(tmp_path):
+    import json
+
+    mod = _load_verifier()
+    assert mod.check_notebooks_and_secrets_invariant(REPO_ROOT) == []
+
+    nb_dir = tmp_path / "notebooks"
+    nb_dir.mkdir()
+    # Proof 1: Colab IndentationError (real mistake from session) + missing weight keys
+    bad_nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [
+            {
+                "cell_type": "code",
+                "metadata": {},
+                "source": ["if True:\n    x = 1\n  else:\n    x = 2\n"],
+                "outputs": [],
+                "execution_count": None,
+            }
+        ],
+    }
+    (nb_dir / "train_paper_bag_broken.ipynb").write_text(json.dumps(bad_nb), encoding="utf-8")
+
+    # Proof 2: Hardcoded secret token in Python module
+    pkg = tmp_path / "paxini_grip"
+    pkg.mkdir()
+    fake_tok = "hf_" + "A1b2C3d4E5f6G7h8I9j0K1l2"
+    (pkg / "leaked.py").write_text(f'TOKEN = "{fake_tok}"\n', encoding="utf-8")
+
+    errs = mod.check_notebooks_and_secrets_invariant(tmp_path)
+    assert any("syntax/indentation error" in e for e in errs), errs
+    assert any("REQUIRED_WEIGHT_KEYS" in e for e in errs), errs
+    assert any("Hugging Face token" in e for e in errs), errs
+
+
+def test_cli_build_parser_covers_all_subcommands():
+    import argparse
+    from paxini_grip.cli import build_parser
+
+    parser = build_parser()
+    subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    assert subs
+    names = set(subs[0].choices.keys())
+    for required in ("viewer", "map", "replay", "calibrate-gate", "collect-bag", "challenge", "export-colab"):
+        assert required in names, f"Missing CLI subcommand {required!r}"

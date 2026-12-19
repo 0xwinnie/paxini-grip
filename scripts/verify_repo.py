@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import json
 import py_compile
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import List
+from typing import List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -143,14 +144,24 @@ def check_rerun_only_policy(root: Path = REPO_ROOT) -> List[str]:
             for p in sorted((root / d).rglob(ext)):
                 errors.append(f"Forbidden web UI asset inside {d}/: {p.relative_to(root)} (Rerun-only policy)")
 
-    # 4. No mock mode in rerun_ui.py
+    # 4. No mock mode in live hardware Rerun runners
+    hardware_only_runners = (
+        "paxini_grip/rerun_ui.py",
+        "paxini_grip/tactile_mapper.py",
+        "paxini_grip/challenge_runner.py",
+    )
     rerun_ui_path = root / "paxini_grip" / "rerun_ui.py"
     if not rerun_ui_path.exists():
         errors.append("Missing required Rerun viewer module: paxini_grip/rerun_ui.py")
-    else:
-        rui_src = rerun_ui_path.read_text(encoding="utf-8")
-        if re.search(r"\bdef\s+run_mock\b", rui_src) or re.search(r'["\']--mock["\']', rui_src):
-            errors.append("paxini_grip/rerun_ui.py must not define run_mock or --mock (hardware-only viewer)")
+    for rel_runner in hardware_only_runners:
+        runner_path = root / rel_runner
+        if not runner_path.exists():
+            continue
+        runner_src = runner_path.read_text(encoding="utf-8")
+        if re.search(r"\bdef\s+run_mock\b", runner_src) or re.search(r'["\']--mock["\']', runner_src):
+            errors.append(
+                f"{rel_runner} must not define run_mock or --mock (real hardware-only Rerun runner)"
+            )
 
     # 5. pyproject.toml dependency check
     pyproj = root / "pyproject.toml"
@@ -222,8 +233,82 @@ def check_single_contact_detector_invariant(root: Path = REPO_ROOT) -> List[str]
     return errors
 
 
+SECRET_PATTERNS = (
+    ("Hugging Face token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+    ("Google API key", re.compile(r"\bAIza[A-Za-z0-9_-]{30,}\b")),
+    ("API secret key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+)
+
+
+def check_notebooks_and_secrets_invariant(root: Path = REPO_ROOT) -> List[str]:
+    """Validate Colab notebook AST/weight-key parity and block hardcoded secrets."""
+    errors: List[str] = []
+
+    required_keys: Tuple[str, ...] = ()
+    try:
+        from paxini_grip.blind_classifier import REQUIRED_WEIGHT_KEYS
+
+        required_keys = tuple(REQUIRED_WEIGHT_KEYS)
+    except Exception:
+        required_keys = ()
+
+    nb_dir = root / "notebooks"
+    if nb_dir.exists():
+        for nb_path in sorted(nb_dir.glob("*.ipynb")):
+            rel = nb_path.relative_to(root).as_posix()
+            raw = nb_path.read_text(encoding="utf-8")
+            for label, pat in SECRET_PATTERNS:
+                if pat.search(raw):
+                    errors.append(
+                        f"{rel}: hardcoded {label} detected — load secrets via environment variables or Colab userdata"
+                    )
+            try:
+                nb = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                errors.append(f"{rel}: invalid notebook JSON ({exc})")
+                continue
+
+            code_chunks: List[str] = []
+            for idx, cell in enumerate(nb.get("cells", [])):
+                if cell.get("cell_type") != "code":
+                    continue
+                src = "".join(cell.get("source", []))
+                code_chunks.append(src)
+                cleaned = "\n".join(
+                    line if not line.lstrip().startswith(("!", "%")) else "pass"
+                    for line in src.splitlines()
+                )
+                try:
+                    ast.parse(cleaned, filename=f"{rel}:cell[{idx}]")
+                except SyntaxError as exc:
+                    errors.append(
+                        f"{rel}:cell[{idx}]: Python syntax/indentation error ({exc.msg} at line {exc.lineno})"
+                    )
+
+            if nb_path.name.startswith("train_paper_bag") and required_keys:
+                full_code = "\n".join(code_chunks)
+                missing = [k for k in required_keys if k not in full_code]
+                if missing:
+                    errors.append(
+                        f"{rel}: missing TacNet91Hz REQUIRED_WEIGHT_KEYS {missing} "
+                        "(must match paxini_grip/blind_classifier.py)"
+                    )
+
+    for p in _iter_py_files(root, ("paxini_grip", "scripts", "tests")):
+        rel = p.relative_to(root).as_posix()
+        if rel in ("scripts/verify_repo.py", "tests/test_repo_policy.py"):
+            continue
+        src = p.read_text(encoding="utf-8")
+        for label, pat in SECRET_PATTERNS:
+            if pat.search(src):
+                errors.append(
+                    f"{rel}: hardcoded {label} detected — use environment variables instead of committing credentials"
+                )
+    return errors
+
+
 def check_syntax_and_cli(root: Path = REPO_ROOT) -> List[str]:
-    """Compile all Python files and verify CLI --help invocations."""
+    """Compile all Python files and dynamically verify --help on EVERY CLI subcommand."""
     errors: List[str] = []
     for p in _iter_py_files(root, ("paxini_grip", "scripts", "tests")):
         try:
@@ -231,15 +316,23 @@ def check_syntax_and_cli(root: Path = REPO_ROOT) -> List[str]:
         except py_compile.PyCompileError as e:
             errors.append(f"py_compile failed for {p.relative_to(root)}: {e}")
 
-    for subcmd in (["--help"], ["viewer", "--help"], ["map", "--help"], ["replay", "--help"], ["calibrate-gate", "--help"]):
-        res = subprocess.run(
-            [sys.executable, "-m", "paxini_grip.cli", *subcmd],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            errors.append(f"CLI check `paxini-grip {' '.join(subcmd)}` failed:\n{res.stderr.strip()}")
+    probe = (
+        "import argparse; from paxini_grip.cli import build_parser; "
+        "p = build_parser(); p.format_help(); "
+        "subs = [a for a in p._actions if isinstance(a, argparse._SubParsersAction)]; "
+        "assert subs, 'no subparsers registered'; "
+        "checked = []; "
+        "[ (sub.format_help(), checked.append(name)) for sp in subs for name, sub in sp.choices.items() ]; "
+        "print(len(checked))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        errors.append(f"Dynamic CLI --help check failed:\n{res.stderr.strip()}")
     return errors
 
 
@@ -253,6 +346,7 @@ def main(argv: List[str] | None = None) -> int:
         check_rerun_only_policy(REPO_ROOT)
         + check_stream_gateway_invariant(REPO_ROOT)
         + check_single_contact_detector_invariant(REPO_ROOT)
+        + check_notebooks_and_secrets_invariant(REPO_ROOT)
     )
     if policy_errors:
         for e in policy_errors:

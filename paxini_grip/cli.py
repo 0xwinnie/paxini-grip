@@ -686,7 +686,7 @@ def _add_sdk_commands(sub) -> None:
 _GEN_COMMANDS = ("sensors", "smoke", "record", "run", "panel", "mock-dataset", "viewer", "demo", "features")
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="paxini-grip", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -966,6 +966,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             help="sensor generation: 3 (default, verified) or 4 (EXPERIMENTAL, see docs/gen4_notes.md); "
                  "env PAXINI_SENSOR_GEN also works")
 
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
     gen = getattr(args, "sensor_gen", None) or int(os.environ.get("PAXINI_SENSOR_GEN", "0") or 0) or None
     if gen:

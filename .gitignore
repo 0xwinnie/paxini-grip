@@ -29,9 +29,13 @@ data/sessions/
 data/datasets/
 data/demo/
 data/exports/
+data/bread_gate.json
+data/golden_library.json
+data/golden_reference.json
 models/*.joblib
 *.parquet
 *.zip
+uv.lock
 
 # Local secrets
 .env

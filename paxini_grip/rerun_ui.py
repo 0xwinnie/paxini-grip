@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
+from pathlib import Path
 import sys
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -434,6 +436,10 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
         rr.init(app_id, spawn=False)
         rr.connect_grpc()
     else:
+        venv_bin = str(Path(sys.executable).resolve().parent)
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        if venv_bin not in path_parts:
+            os.environ["PATH"] = venv_bin + os.pathsep + os.environ.get("PATH", "")
         rr.init(app_id, spawn=True)
 
 

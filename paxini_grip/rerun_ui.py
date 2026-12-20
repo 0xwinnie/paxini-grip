@@ -436,7 +436,7 @@ def _connect_or_spawn_rerun(rr, app_id: str, *, spawn: bool, no_viewer: bool) ->
         rr.init(app_id, spawn=False)
         rr.connect_grpc()
     else:
-        venv_bin = str(Path(sys.executable).resolve().parent)
+        venv_bin = str(Path(sys.executable).parent)
         path_parts = os.environ.get("PATH", "").split(os.pathsep)
         if venv_bin not in path_parts:
             os.environ["PATH"] = venv_bin + os.pathsep + os.environ.get("PATH", "")

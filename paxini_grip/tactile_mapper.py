@@ -163,6 +163,7 @@ class _BoardWorker:
         self._lock = threading.Lock()
         self._latest_forces: Dict[str, Tuple[float, float, float]] = {}
         self._latest_dist: Dict[str, List[Tuple[int, int, int]]] = {}
+        self._masked_fingers: Tuple[str, ...] = ()
         self._frame_seq = 0
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -208,6 +209,7 @@ class _BoardWorker:
             gen = stream_auto_push_resilient(self.board, config=self.auto_push_config)
             got_frame = False
             sat_streak: Dict[str, int] = {}
+            clean_streak: Dict[str, int] = {}
             masked_fingers: set[str] = set()
             try:
                 for frame in gen:
@@ -216,28 +218,23 @@ class _BoardWorker:
                     got_frame = True
                     forces = dict(frame.resultant_forces_newtons)
                     dist = dict(frame.distributed_forces)
-                    # Detect any fingertip with a loose/shorted FPC pegged at 25.5 N full-scale
-                    for mod_name, fv in list(forces.items()):
-                        if fv[2] >= 25.4:
-                            sat_streak[mod_name] = sat_streak.get(mod_name, 0) + 1
-                            if sat_streak[mod_name] == 10 and mod_name not in masked_fingers:
-                                masked_fingers.add(mod_name)
-                                print(
-                                    f"\n  [WARN] {mod_name} is pegged at 25.5 N saturation (loose/pinched FPC cable) — "
-                                    "masking it to 0 N so your other fingers keep working cleanly!",
-                                    flush=True,
-                                )
-                        else:
-                            sat_streak[mod_name] = 0
-                            if mod_name in masked_fingers:
-                                masked_fingers.discard(mod_name)
-                        if mod_name in masked_fingers:
-                            forces[mod_name] = (0.0, 0.0, 0.0)
-                            n_p = len(dist.get(mod_name, ()))
-                            dist[mod_name] = [(0, 0, 0)] * n_p
+                    newly_masked = sanitize_saturated_fingers(
+                        forces,
+                        dist,
+                        sat_streak=sat_streak,
+                        clean_streak=clean_streak,
+                        masked_fingers=masked_fingers,
+                    )
+                    for mod_name in newly_masked:
+                        print(
+                            f"\n  [WARN] {mod_name} is pegged at 25.5 N saturation (loose/pinched FPC cable) — "
+                            "latching mask to 0 N until 30 consecutive clean frames so other fingers stay clean!",
+                            flush=True,
+                        )
                     with self._lock:
                         self._latest_forces = forces
                         self._latest_dist = dist
+                        self._masked_fingers = tuple(sorted(masked_fingers))
                         self._frame_seq += 1
                 return
             except BaseException as e:
@@ -268,6 +265,11 @@ class _BoardWorker:
         with self._lock:
             return self._frame_seq, dict(self._latest_forces), dict(self._latest_dist)
 
+    def snapshot_faults(self) -> Tuple[str, ...]:
+        """Return tuple of currently saturation-masked fingertip module names."""
+        with self._lock:
+            return self._masked_fingers
+
     def close(self) -> None:
         from .sensor import quiesce_high_speed_board
 
@@ -279,6 +281,53 @@ class _BoardWorker:
             quiesce_high_speed_board(self.board, attempts=2, quiet_s=0.04)
             self.board.close()
             self.board = None
+
+
+def sanitize_saturated_fingers(
+    forces: Dict[str, Tuple[float, float, float]],
+    dist: Dict[str, List[Tuple[int, int, int]]],
+    *,
+    sat_streak: Dict[str, int],
+    clean_streak: Dict[str, int],
+    masked_fingers: set[str],
+    sat_threshold_n: float = 25.4,
+    recover_below_n: float = 20.0,
+    latch_frames: int = 5,
+    unmask_clean_frames: int = 30,
+) -> List[str]:
+    """Clamp full-scale 25.5 N FPC spikes immediately and latch faulty fingers.
+
+    - Any single frame with ``fz >= sat_threshold_n`` is clamped to 0 N & 0 taxels immediately
+      so pre-latch spikes never leak into recorded episodes.
+    - After ``latch_frames`` consecutive saturated frames, the module latches into
+      ``masked_fingers`` and stays masked until ``unmask_clean_frames`` consecutive frames
+      below ``recover_below_n`` confirm a stable cable recovery.
+    """
+    newly_masked: List[str] = []
+    for mod_name, fv in list(forces.items()):
+        is_sat = fv[2] >= sat_threshold_n
+        if is_sat:
+            sat_streak[mod_name] = sat_streak.get(mod_name, 0) + 1
+            clean_streak[mod_name] = 0
+            if sat_streak[mod_name] >= latch_frames and mod_name not in masked_fingers:
+                masked_fingers.add(mod_name)
+                newly_masked.append(mod_name)
+        else:
+            sat_streak[mod_name] = 0
+            if mod_name in masked_fingers:
+                if fv[2] < recover_below_n:
+                    clean_streak[mod_name] = clean_streak.get(mod_name, 0) + 1
+                    if clean_streak[mod_name] >= unmask_clean_frames:
+                        masked_fingers.discard(mod_name)
+                        clean_streak[mod_name] = 0
+                else:
+                    clean_streak[mod_name] = 0
+
+        if is_sat or mod_name in masked_fingers:
+            forces[mod_name] = (0.0, 0.0, 0.0)
+            n_p = len(dist.get(mod_name, ()))
+            dist[mod_name] = [(0, 0, 0)] * n_p
+    return newly_masked
 
 
 def _taxel_texture_stats(pts: Sequence[Tuple[int, int, int]]) -> Tuple[float, float]:

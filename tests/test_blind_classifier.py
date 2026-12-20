@@ -906,6 +906,125 @@ class TestChallengeRunner:
         bp_collect = build_collect_blueprint(four_fingers)
         assert bp_collect is not None
 
+    def test_sanitize_saturated_fingers_immediate_clamp_and_latch(self):
+        from paxini_grip.tactile_mapper import sanitize_saturated_fingers
+
+        sat_streak: dict[str, int] = {}
+        clean_streak: dict[str, int] = {}
+        masked: set[str] = set()
+
+        # Frame 1: single 25.5 N spike must be clamped immediately (zero 9-frame leak!)
+        forces = {"Thumb-Tip": (0.1, 0.2, 2.0), "Index-Tip": (0.0, 0.0, 25.5)}
+        dist = {"Thumb-Tip": [(0, 0, 5)] * 4, "Index-Tip": [(0, 0, 120)] * 4}
+        newly = sanitize_saturated_fingers(
+            forces, dist, sat_streak=sat_streak, clean_streak=clean_streak, masked_fingers=masked
+        )
+        assert newly == []
+        assert forces["Index-Tip"] == (0.0, 0.0, 0.0)
+        assert dist["Index-Tip"] == [(0, 0, 0)] * 4
+        assert forces["Thumb-Tip"] == (0.1, 0.2, 2.0)
+
+        # Frames 2..5: latches into masked_fingers on frame 5
+        for _ in range(4):
+            forces = {"Index-Tip": (0.0, 0.0, 25.5)}
+            dist = {"Index-Tip": [(0, 0, 100)] * 2}
+            newly = sanitize_saturated_fingers(
+                forces, dist, sat_streak=sat_streak, clean_streak=clean_streak, masked_fingers=masked
+            )
+        assert newly == ["Index-Tip"]
+        assert "Index-Tip" in masked
+
+        # 29 clean frames must NOT unmask yet (prevents intermittent cable flapping)
+        for _ in range(29):
+            forces = {"Index-Tip": (0.0, 0.0, 1.5)}
+            dist = {"Index-Tip": [(0, 0, 5)] * 2}
+            sanitize_saturated_fingers(
+                forces, dist, sat_streak=sat_streak, clean_streak=clean_streak, masked_fingers=masked
+            )
+            assert "Index-Tip" in masked
+            assert forces["Index-Tip"] == (0.0, 0.0, 0.0)
+
+        # 30th clean frame unmasks cleanly
+        forces = {"Index-Tip": (0.0, 0.0, 1.5)}
+        dist = {"Index-Tip": [(0, 0, 5)] * 2}
+        sanitize_saturated_fingers(
+            forces, dist, sat_streak=sat_streak, clean_streak=clean_streak, masked_fingers=masked
+        )
+        assert "Index-Tip" not in masked
+        assert forces["Index-Tip"] == (0.0, 0.0, 1.5)
+
+    def test_ambiguity_gate_multitouch_voter_and_jsonl_telemetry(self, tmp_path: Path):
+        from paxini_grip.blind_classifier import BlindPrediction
+        from paxini_grip.challenge_runner import (
+            MultiTouchVoter,
+            _append_challenge_telemetry_jsonl,
+            assess_prediction_confidence,
+        )
+
+        def _mk_pred(cls: str, p_cro: float, p_bun: float, ood: bool = False) -> BlindPrediction:
+            probs = {"flaky_croissant": p_cro, "fresh_soft_bun": p_bun, "fake_foam": max(0.0, 1.0 - p_cro - p_bun)}
+            return BlindPrediction(
+                predicted_class=cls,
+                display_name=cls,
+                confidence=probs[cls],
+                probabilities=probs,
+                qa_status="UNKNOWN" if ood else "PASS",
+                ood_distance=12.0 if ood else 4.0,
+                ood_threshold=10.0,
+                is_ood=ood,
+                embedding=np.ones((EMBED_DIM,), dtype=np.float32),
+                summary={"compliance_mm2_per_n": 22.0, "peak_fz_n": 2.5},
+                spoken_text="test",
+                source="tacnet91",
+            )
+
+        # Ambiguous low-confidence & narrow-margin predictions flagged UNCERTAIN
+        unc1, ru1, gap1 = assess_prediction_confidence(_mk_pred("fresh_soft_bun", 0.34, 0.36))
+        assert unc1 is True and ru1 == "flaky_croissant" and gap1 == pytest.approx(2.0, abs=0.1)
+
+        unc2, ru2, gap2 = assess_prediction_confidence(_mk_pred("flaky_croissant", 0.72, 0.20))
+        assert unc2 is False and ru2 == "fresh_soft_bun" and gap2 == pytest.approx(52.0, abs=0.1)
+
+        # OOD is handled directly as UNKNOWN (not uncertain)
+        unc_ood, _, _ = assess_prediction_confidence(_mk_pred("fake_foam", 0.30, 0.30, ood=True))
+        assert unc_ood is False
+
+        # 3-touch voter averages 2 croissant + 1 noisy bun -> confident croissant consensus
+        voter = MultiTouchVoter(required_votes=3)
+        dmap = {"flaky_croissant": "Fresh Flaky Croissant", "fresh_soft_bun": "Fresh Soft Bun", "fake_foam": "Fake Foam"}
+        qmap = {"flaky_croissant": "PASS", "fresh_soft_bun": "PASS", "fake_foam": "DECOY"}
+        p1, d1, r1 = voter.push(_mk_pred("flaky_croissant", 0.75, 0.20), display_names=dmap, qa_status_map=qmap)
+        assert p1 is None and (d1, r1) == (1, 3)
+        p2, d2, r2 = voter.push(_mk_pred("fresh_soft_bun", 0.42, 0.48), display_names=dmap, qa_status_map=qmap)
+        assert p2 is None and (d2, r2) == (2, 3)
+        p3, d3, r3 = voter.push(_mk_pred("flaky_croissant", 0.78, 0.15), display_names=dmap, qa_status_map=qmap)
+        assert p3 is not None and (d3, r3) == (3, 3)
+        assert p3.predicted_class == "flaky_croissant"
+        assert p3.confidence > 0.60
+        assert "vote3" in p3.source
+
+        # Structured JSONL telemetry log
+        log_p = tmp_path / "challenge_test.jsonl"
+        row = _append_challenge_telemetry_jsonl(
+            log_p,
+            session_s=42.5,
+            pred=p3,
+            is_uncertain=False,
+            runner_up="fresh_soft_bun",
+            gap_pp=35.0,
+            finger_names=["Thumb-Tip", "Index-Tip"],
+            ep_wrench=[[(0.1, 0.2, 2.4), (0.0, 0.0, 2.1)]],
+            ep_metrics=[[(60.0, 40.0, 0.22), (55.0, 38.0, 0.18)]],
+            sensor_faults=["Index-Tip"],
+            vote_count=3,
+        )
+        assert log_p.exists()
+        saved = json.loads(log_p.read_text(encoding="utf-8").strip())
+        assert saved["decision"] == "flaky_croissant"
+        assert saved["sensor_faults"] == ["Index-Tip"]
+        assert saved["per_finger_peak_fz_n"]["Thumb-Tip"] == pytest.approx(2.4)
+        assert saved["votes"] == 3 and row["session_s"] == 42.5
+
 
 # ---------------------------------------------------------------------------
 # 7. Colab Training Notebook & Operator Guide Verification

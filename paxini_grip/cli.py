@@ -439,6 +439,10 @@ def cmd_challenge(a):
         show_arrows=not a.no_arrows,
         spawn=a.spawn,
         no_viewer=a.no_viewer,
+        votes=a.votes,
+        min_confidence=a.min_confidence,
+        min_margin_pp=a.min_margin,
+        telemetry_log_path=a.telemetry_log,
     )
     if rc:
         sys.exit(rc)
@@ -890,6 +894,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-arrows", action="store_true", help="hide 3D per-taxel force & shear arrows")
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
     p.add_argument("--no-viewer", action="store_true", help="skip launching/connecting Rerun viewer")
+    p.add_argument("--votes", type=int, default=1, help="number of squeezes to average before final reveal (e.g. 3 for 3-touch voting)")
+    p.add_argument("--min-confidence", type=float, default=0.50, help="minimum top-1 probability (0..1) before flagging UNCERTAIN (default: 0.50)")
+    p.add_argument("--min-margin", type=float, default=10.0, help="minimum top-1 vs top-2 margin in percentage points before flagging UNCERTAIN (default: 10.0)")
+    p.add_argument("--telemetry-log", type=Path, default=None, help="optional JSONL path for automatic per-squeeze telemetry logging")
     p.set_defaults(func=cmd_challenge)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")

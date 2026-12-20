@@ -11,6 +11,8 @@ taxels @ ~91 Hz) with zero vision required, featuring:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
 import math
 import os
 from pathlib import Path
@@ -68,6 +70,159 @@ DEFAULT_MODEL_PATH = Path("models/paper_bag_tacnet.npz")
 DEFAULT_ONLINE_STATE_PATH = Path("models/paper_bag_online_state.npz")
 DEFAULT_COLLECT_OUT_DIR = Path("data/datasets/paper_bag_v1")
 DEFAULT_LIVE_DATASET_DIR = Path("data/datasets/paper_bag_live")
+DEFAULT_CHALLENGE_LOG_DIR = Path("data/sessions")
+
+
+def assess_prediction_confidence(
+    pred: BlindPrediction,
+    *,
+    min_confidence: float = 0.50,
+    min_margin_pp: float = 10.0,
+) -> Tuple[bool, str, float]:
+    """Evaluate whether a live prediction is ambiguous (low confidence or narrow top-2 margin).
+
+    Returns ``(is_uncertain, runner_up_class, gap_pp)``. OOD detections are handled by
+    ``pred.is_ood`` directly and return ``is_uncertain=False``.
+    """
+    ranked = sorted(pred.probabilities.items(), key=lambda kv: float(kv[1]), reverse=True)
+    top_prob = float(ranked[0][1]) if ranked else float(pred.confidence)
+    runner_up = str(ranked[1][0]) if len(ranked) >= 2 else ""
+    second_prob = float(ranked[1][1]) if len(ranked) >= 2 else 0.0
+    gap_pp = max(0.0, (top_prob - second_prob) * 100.0)
+    if pred.is_ood:
+        return False, runner_up, gap_pp
+    is_uncertain = (pred.confidence < float(min_confidence)) or (gap_pp < float(min_margin_pp))
+    return is_uncertain, runner_up, gap_pp
+
+
+class MultiTouchVoter:
+    """Optional N-squeeze soft-probability consensus voter (`--votes 3`)."""
+
+    def __init__(self, required_votes: int = 1):
+        self.required_votes = max(1, int(required_votes))
+        self._buffer: List[BlindPrediction] = []
+
+    def reset(self) -> None:
+        self._buffer.clear()
+
+    @property
+    def count(self) -> int:
+        return len(self._buffer)
+
+    def push(
+        self,
+        pred: BlindPrediction,
+        *,
+        display_names: Dict[str, str],
+        qa_status_map: Dict[str, str],
+    ) -> Tuple[Optional[BlindPrediction], int, int]:
+        """Add one squeeze prediction; returns ``(consensus_pred_or_None, done, required)``."""
+        if self.required_votes <= 1:
+            return pred, 1, 1
+
+        self._buffer.append(pred)
+        if len(self._buffer) < self.required_votes:
+            return None, len(self._buffer), self.required_votes
+
+        buf = list(self._buffer)
+        self._buffer.clear()
+
+        cls_keys = list(buf[-1].probabilities.keys())
+        avg_probs = {
+            c: float(np.mean([float(p.probabilities.get(c, 0.0)) for p in buf]))
+            for c in cls_keys
+        }
+        p_sum = sum(avg_probs.values())
+        if p_sum > 1e-9:
+            avg_probs = {c: v / p_sum for c, v in avg_probs.items()}
+
+        best_cls = max(avg_probs, key=lambda c: avg_probs[c])
+        best_conf = float(avg_probs[best_cls])
+        mean_ood = float(np.mean([float(p.ood_distance) for p in buf]))
+        ood_thr = float(buf[-1].ood_threshold)
+        is_ood = all(p.is_ood for p in buf) or (mean_ood > ood_thr)
+        qa = "UNKNOWN" if is_ood else qa_status_map.get(best_cls, buf[-1].qa_status)
+        disp = display_names.get(best_cls, best_cls)
+
+        merged_summary: Dict[str, float] = {}
+        for k in buf[-1].summary:
+            vals = [float(p.summary.get(k, 0.0)) for p in buf]
+            merged_summary[k] = float(np.mean(vals))
+
+        spoken = (
+            f"Unknown mystery material after {self.required_votes} touches! Closest match is {disp} at {best_conf * 100:.0f} percent."
+            if is_ood
+            else f"{disp}! {best_conf * 100:.0f} percent sure across {self.required_votes} squeezes."
+        )
+        merged = BlindPrediction(
+            predicted_class=best_cls,
+            display_name=disp,
+            confidence=best_conf,
+            probabilities=avg_probs,
+            qa_status=qa,
+            ood_distance=mean_ood,
+            ood_threshold=ood_thr,
+            is_ood=is_ood,
+            embedding=np.mean([p.embedding for p in buf], axis=0).astype(np.float32),
+            summary=merged_summary,
+            spoken_text=spoken,
+            source=f"{buf[-1].source}+vote{self.required_votes}",
+        )
+        return merged, self.required_votes, self.required_votes
+
+
+def _append_challenge_telemetry_jsonl(
+    log_path: Path,
+    *,
+    session_s: float,
+    pred: BlindPrediction,
+    is_uncertain: bool,
+    runner_up: str,
+    gap_pp: float,
+    finger_names: Sequence[str],
+    ep_wrench: Sequence[Sequence[Tuple[float, float, float]]],
+    ep_metrics: Sequence[Sequence[Tuple[float, float, float]]],
+    sensor_faults: Sequence[str],
+    vote_count: int = 1,
+) -> Dict[str, object]:
+    """Append one structured JSONL telemetry record per squeeze for offline/field audit."""
+    per_finger_peak_fz: Dict[str, float] = {}
+    per_finger_max_area: Dict[str, float] = {}
+    if ep_wrench and ep_metrics:
+        wr = np.asarray(ep_wrench, dtype=np.float64)
+        met = np.asarray(ep_metrics, dtype=np.float64)
+        for fi, fname in enumerate(finger_names):
+            if fi < wr.shape[1]:
+                per_finger_peak_fz[fname] = round(float(np.max(np.clip(wr[:, fi, 2], 0.0, None))), 3)
+            if fi < met.shape[1]:
+                per_finger_max_area[fname] = round(float(np.max(np.clip(met[:, fi, 0], 0.0, None))), 2)
+
+    decision = "unknown" if pred.is_ood else ("uncertain" if is_uncertain else pred.predicted_class)
+    row: Dict[str, object] = {
+        "utc": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+        "session_s": round(float(session_s), 3),
+        "decision": decision,
+        "top_candidate": pred.predicted_class,
+        "confidence_pct": round(float(pred.confidence) * 100.0, 2),
+        "runner_up": runner_up,
+        "gap_pp": round(float(gap_pp), 2),
+        "is_uncertain": bool(is_uncertain),
+        "is_ood": bool(pred.is_ood),
+        "ood_distance": round(float(pred.ood_distance), 3),
+        "ood_threshold": round(float(pred.ood_threshold), 3),
+        "qa_status": "UNCERTAIN" if is_uncertain else pred.qa_status,
+        "source": pred.source,
+        "votes": int(vote_count),
+        "sensor_faults": list(sensor_faults),
+        "per_finger_peak_fz_n": per_finger_peak_fz,
+        "per_finger_max_area_mm2": per_finger_max_area,
+        "probabilities_pct": {k: round(float(v) * 100.0, 2) for k, v in pred.probabilities.items()},
+        "physics_summary": {k: round(float(v), 4) for k, v in pred.summary.items()},
+    }
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    return row
 DEFAULT_FINGER_SPECS: List[Tuple[str, str]] = [
     ("Ring-Tip", "ring_tip"),
     ("Little-Tip", "little_tip"),
@@ -603,12 +758,18 @@ def _format_reveal_markdown(
     status_banner: str = "",
     enroll_state: Optional[Tuple[str, int, int]] = None,
     pending_feedback: bool = False,
+    is_uncertain: bool = False,
+    runner_up: str = "",
+    gap_pp: float = 0.0,
+    sensor_faults: Sequence[str] = (),
 ) -> str:
     lines: List[str] = []
     if is_blind:
         lines.append(f"🔴 **{BLIND_BANNER_TEXT}**")
     else:
         lines.append("🟢 **CAMERA LIVE — SILVER CROSS-MODAL TEACHER ARMED**")
+    if sensor_faults:
+        lines.append(f"⚠️ **SENSOR FAULT MASKED:** `{', '.join(sensor_faults)}` (25.5 N FPC saturation — check ribbon cable)")
 
     if enroll_state is not None:
         e_name, e_done, e_total = enroll_state
@@ -627,16 +788,22 @@ def _format_reveal_markdown(
             "UNKNOWN": "❓",
         }.get(pred.qa_status, "⚪")
         conf_pct = pred.confidence * 100.0
-        title = (
-            f"❓ UNKNOWN MATERIAL (closest: {pred.display_name})"
-            if pred.is_ood
-            else f"{qa_icon} {pred.display_name}"
-        )
+        runner_disp = display_names.get(runner_up, runner_up) if runner_up else ""
+        if pred.is_ood:
+            title = f"❓ UNKNOWN MATERIAL (closest: {pred.display_name})"
+            qa_shown = "UNKNOWN"
+        elif is_uncertain:
+            vs_txt = f" vs {runner_disp}" if runner_disp else ""
+            title = f"⚠️ UNCERTAIN — {pred.display_name}{vs_txt} (squeeze again)"
+            qa_shown = "UNCERTAIN"
+        else:
+            title = f"{qa_icon} {pred.display_name}"
+            qa_shown = pred.qa_status
         s = pred.summary
         lines.extend([
             "",
             f"## {title}",
-            f"**Confidence:** `{conf_pct:.1f}%` · **QA Verdict:** `{pred.qa_status}` · **Source:** `{pred.source}`",
+            f"**Confidence:** `{conf_pct:.1f}%` (margin `{gap_pp:.1f} pp`) · **QA Verdict:** `{qa_shown}` · **Source:** `{pred.source}`",
             f"**OOD Distance:** `{pred.ood_distance:.2f}` (limit `{pred.ood_threshold:.2f}`)",
             "",
             "### 91 Hz Physics Evidence (Impossible with Camera / Load Cell)",
@@ -1269,6 +1436,10 @@ def run_paper_bag_challenge(
     show_arrows: bool = True,
     spawn: bool = False,
     no_viewer: bool = False,
+    votes: int = 1,
+    min_confidence: float = 0.50,
+    min_margin_pp: float = 10.0,
+    telemetry_log_path: Optional[Path] = None,
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     model_p = Path(model_path)
@@ -1373,8 +1544,19 @@ def run_paper_bag_challenge(
 
         is_blind_now = True if (blind or cam_worker is None) else False
         latest_pred: Optional[BlindPrediction] = None
+        latest_uncertain = False
+        latest_runner_up = ""
+        latest_gap_pp = 0.0
+        latest_faults: Tuple[str, ...] = ()
         last_captured: Optional[_CapturedEpisode] = None
         last_feedback_applied = True
+        voter = MultiTouchVoter(required_votes=votes)
+        session_tag = time.strftime("%Y%m%d_%H%M%S")
+        telem_path = (
+            Path(telemetry_log_path)
+            if telemetry_log_path is not None
+            else DEFAULT_CHALLENGE_LOG_DIR / f"challenge_{session_tag}.jsonl"
+        )
         status_banner = "Ready — squeeze any mystery object inside the paper bag!"
         enroll_target_name: Optional[str] = None
         enroll_episodes: List[_CapturedEpisode] = []
@@ -1397,6 +1579,10 @@ def run_paper_bag_challenge(
                         status_banner=status_banner,
                         enroll_state=e_state,
                         pending_feedback=(last_captured is not None and not last_feedback_applied),
+                        is_uncertain=latest_uncertain,
+                        runner_up=latest_runner_up,
+                        gap_pp=latest_gap_pp,
+                        sensor_faults=latest_faults,
                     ),
                     media_type="text/markdown",
                 ),
@@ -1423,6 +1609,10 @@ def run_paper_bag_challenge(
             _refresh_rerun_cards(0.0)
 
         print("\n=== Paper-Bag Blindfolded Tactile Challenge LIVE ===")
+        print(
+            f"Telemetry log: {telem_path} | Votes: {voter.required_votes} | "
+            f"Certainty gate: conf>={min_confidence * 100:.0f}%, margin>={min_margin_pp:.0f}pp"
+        )
         print("Keys: [Enter/y] Confirm GOLD | [1-9] Correct (2x weight) | [n] 3-Touch New Object | [u] Undo | [q] Quit")
         for i, cls_name in enumerate(adapter.class_names[:9]):
             print(f"  [{i + 1}] {adapter.display_names.get(cls_name, cls_name)} ({cls_name})")
@@ -1443,7 +1633,6 @@ def run_paper_bag_challenge(
         last_cam_t = 0.0
         last_cam_seq = -1
         last_seqs = [-1] * len(workers)
-        session_tag = time.strftime("%Y%m%d_%H%M%S")
         live_sample_seq = 0
 
         t0 = time.monotonic()
@@ -1590,13 +1779,15 @@ def run_paper_bag_challenge(
                     pts = dist.get(raw_mod, [])
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
+                    # Match strict collect-bag contact gating (relaxed=False) so strap pre-load
+                    # and bag-wall grazes never prepend zero-area frames into live episodes.
                     is_active = is_fingertip_contact(
                         fz,
                         pts,
                         threshold_n=threshold_n,
                         threshold_lsb=threshold_lsb,
                         holding=was_active[name],
-                        relaxed=True,
+                        relaxed=False,
                     )
                     if is_active:
                         currently_active.append(name)
@@ -1604,10 +1795,12 @@ def run_paper_bag_challenge(
                         tick_fxy_sum += math.hypot(fx, fy)
                         tick_active_count += 1
 
-                    if is_active or was_active[name]:
+                    # Always keep metrics fresh while in contact (prevents stale cross-squeeze
+                    # area/kPa from inactive fingers leaking into ep_metrics).
+                    if is_active or was_active[name] or in_contact:
                         m = compute_contact_metrics(coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name])
                         metrics_by_name[name] = m
-                        if rr is not None:
+                        if rr is not None and (is_active or was_active[name]):
                             log_finger_frame(
                                 rr,
                                 slug,
@@ -1770,11 +1963,53 @@ def run_paper_bag_challenge(
                         _refresh_rerun_cards(t_now)
                         continue
 
-                    # Mode B: Blindfolded Tactile Classification & Big Reveal
-                    pred = adapter.predict(ep)
+                    # Mode B: Blindfolded Tactile Classification & Big Reveal (with optional multi-touch voting)
+                    raw_pred = adapter.predict(ep)
+                    latest_faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
+                    voted_pred, v_done, v_req = voter.push(
+                        raw_pred,
+                        display_names=adapter.display_names,
+                        qa_status_map=adapter.qa_status_map,
+                    )
+                    if voted_pred is None:
+                        status_banner = (
+                            f"🗳️ Multi-touch vote `{v_done}/{v_req}` captured "
+                            f"(latest: **{raw_pred.display_name}** `{raw_pred.confidence * 100:.0f}%`) — squeeze again!"
+                        )
+                        print(
+                            f"\n  [VOTE {v_done}/{v_req}] {raw_pred.display_name} ({raw_pred.confidence * 100:.1f}%) "
+                            f"| peakFz={ep.peak_fz_n:.2f}N | squeeze {v_req - v_done} more time(s)"
+                        )
+                        announcer.chime("accept")
+                        _refresh_rerun_cards(t_now)
+                        continue
+
+                    pred = voted_pred
+                    is_uncertain, runner_up, gap_pp = assess_prediction_confidence(
+                        pred,
+                        min_confidence=min_confidence,
+                        min_margin_pp=min_margin_pp,
+                    )
                     latest_pred = pred
+                    latest_uncertain = is_uncertain
+                    latest_runner_up = runner_up
+                    latest_gap_pp = gap_pp
                     last_captured = cap
                     last_feedback_applied = False
+
+                    t_row = _append_challenge_telemetry_jsonl(
+                        telem_path,
+                        session_s=t_now,
+                        pred=pred,
+                        is_uncertain=is_uncertain,
+                        runner_up=runner_up,
+                        gap_pp=gap_pp,
+                        finger_names=all_names,
+                        ep_wrench=ep_wrench,
+                        ep_metrics=ep_metrics,
+                        sensor_faults=latest_faults,
+                        vote_count=v_req,
+                    )
 
                     # Cross-modal SILVER auto-verification when camera is live & NOT blind
                     silver_applied = False
@@ -1785,6 +2020,7 @@ def run_paper_bag_challenge(
                             and vis_cls == pred.predicted_class
                             and pred.confidence >= 0.85
                             and not pred.is_ood
+                            and not is_uncertain
                         ):
                             if adapter.update(ep, vis_cls, trust_tier="SILVER", was_correction=False):
                                 live_sample_seq += 1
@@ -1804,6 +2040,7 @@ def run_paper_bag_challenge(
                                 last_feedback_applied = True
                                 silver_applied = True
 
+                    runner_disp = adapter.display_names.get(runner_up, runner_up) if runner_up else ""
                     if silver_applied:
                         status_banner = (
                             f"🥈 Cross-modal **SILVER** auto-verified (`{pred.display_name}` agreed with Vision, "
@@ -1811,23 +2048,45 @@ def run_paper_bag_challenge(
                         )
                     elif pred.is_ood:
                         status_banner = "❓ OOD Material detected — press `n` to learn it live in 3 touches!"
+                    elif is_uncertain:
+                        status_banner = (
+                            f"⚠️ **Uncertain** (`{pred.display_name}` `{pred.confidence * 100:.0f}%` vs "
+                            f"`{runner_disp}` · margin `{gap_pp:.1f} pp`) — squeeze once more or press `1`-`9` to teach."
+                        )
                     else:
                         status_banner = (
-                            f"Revealed **{pred.display_name}** (`{pred.confidence * 100:.1f}%`) — "
+                            f"Revealed **{pred.display_name}** (`{pred.confidence * 100:.1f}%`, margin `{gap_pp:.1f} pp`) — "
                             "press `Enter`/`y` to confirm or `1`-`9` to correct."
                         )
 
-                    print(
-                        f"\n  [REVEAL] {pred.display_name} ({pred.confidence * 100:.1f}%, QA={pred.qa_status}, "
-                        f"OOD={pred.ood_distance:.2f}/{pred.ood_threshold:.2f}, src={pred.source})"
+                    fault_note = f" | FAULT_MASKED={','.join(latest_faults)}" if latest_faults else ""
+                    f_diag = " ".join(
+                        f"{k.split('-')[0]}={v:.1f}N/{t_row['per_finger_max_area_mm2'].get(k, 0):.0f}mm2"
+                        for k, v in dict(t_row["per_finger_peak_fz_n"]).items()
                     )
-                    print(f"           \"{pred.spoken_text}\"")
+                    qa_label = "UNCERTAIN" if is_uncertain else pred.qa_status
+                    print(
+                        f"\n  [REVEAL t={t_now:6.2f}s] {pred.display_name} ({pred.confidence * 100:.1f}%, "
+                        f"gap={gap_pp:.1f}pp vs {runner_up}, QA={qa_label}, "
+                        f"OOD={pred.ood_distance:.2f}/{pred.ood_threshold:.2f}, src={pred.source}){fault_note}"
+                    )
+                    print(
+                        f"           [{f_diag}] comp={pred.summary.get('compliance_mm2_per_n', 0):.1f} "
+                        f"mu={pred.summary.get('shear_ratio_mu', 0):.2f} hyst={pred.summary.get('hysteresis_pct', 0):.0f}% "
+                        f"crk={pred.summary.get('crackle_drops', 0):.1f}"
+                    )
+                    spoken_line = (
+                        f"Uncertain! {pred.display_name} or {runner_disp}, only {pred.confidence * 100:.0f} percent sure. Please squeeze once more."
+                        if is_uncertain
+                        else pred.spoken_text
+                    )
+                    print(f"           \"{spoken_line}\"")
                     if silver_applied:
                         print(f"           [SILVER AUTO-VERIFIED] Agreed with Vision ({latest_det.bread_type if latest_det else ''})")
 
-                    cue = "warn" if pred.is_ood else ("reject" if pred.qa_status in ("REJECT", "DECOY") else "pass")
+                    cue = "warn" if (pred.is_ood or is_uncertain) else ("reject" if pred.qa_status in ("REJECT", "DECOY") else "pass")
                     announcer.chime(cue)
-                    announcer.speak(pred.spoken_text)
+                    announcer.speak(spoken_line)
 
                     if rr is not None:
                         rr.set_time("session_s", duration=t_now)

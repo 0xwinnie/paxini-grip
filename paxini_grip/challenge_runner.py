@@ -1500,9 +1500,15 @@ def run_collect_explore(
     rejected = 0
 
     try:
-        workers, all_names, finger_specs, finger_binding, coords_by_name, normals_by_name, n_pts_by_name = (
-            _setup_hardware_session(ports=ports, baud=baud, calibrate=calibrate, sensor_part=sensor_part)
-        )
+        workers, finger_specs, finger_binding, n_pts_by_name = _open_boards(ports, baud, calibrate)
+        coords_by_name: Dict[str, np.ndarray] = {}
+        normals_by_name: Dict[str, np.ndarray] = {}
+        for name, _ in finger_specs:
+            coords, part_lbl = resolve_surface_coords(n_pts_by_name[name], sensor_part)
+            coords_by_name[name] = coords
+            normals_by_name[name] = compute_dome_normals(coords)
+            print(f"  - {name}: {n_pts_by_name[name]} pts -> {part_lbl}")
+        all_names = [n for n, _ in finger_specs]
         n_fingers = len(all_names)
         n_taxels_total = sum(n_pts_by_name.values())
         print(
@@ -1518,9 +1524,10 @@ def run_collect_explore(
             cam_worker = WebcamVisionWorker(
                 camera_index=camera_index,
                 api_key=None,
-                model_name=DEFAULT_GEMINI_MODEL,
+                model=DEFAULT_GEMINI_MODEL,
                 vlm_interval_s=9999.0,
-            ).start()
+                aruco_finger_map=build_aruco_finger_map(all_names),
+            ).open()
             print(f"Camera {camera_index} active for exploration keyframes.")
 
         recorder = VisuoTactileDatasetRecorder(
@@ -1615,6 +1622,12 @@ def run_collect_explore(
         t0 = time.monotonic()
 
         while collected < total_target:
+            for w in workers:
+                if w.error is not None:
+                    raise RuntimeError(
+                        f"Paxini board {w.port} stopped streaming: {w.error}\n"
+                        "Unplug & replug the Paxini USB cable for 2 seconds and retry."
+                    )
             snaps = [w.snapshot() for w in workers]
             if all(s[0] == prev for s, prev in zip(snaps, last_seqs)):
                 time.sleep(0.004)
@@ -1625,7 +1638,7 @@ def run_collect_explore(
             is_slide_step = (cur_act == "slide")
 
             if cam_worker is not None:
-                c_seq, c_frame, _ = cam_worker.latest()
+                c_seq, c_frame, _, _ = cam_worker.snapshot()
                 if c_frame is not None and c_seq != last_cam_seq:
                     last_cam_seq = c_seq
                     latest_cam_bgr = c_frame

@@ -33,6 +33,7 @@ data/bread_gate.json
 data/golden_library.json
 data/golden_reference.json
 models/*.joblib
+models/*_online_state.npz
 *.parquet
 *.zip
 uv.lock

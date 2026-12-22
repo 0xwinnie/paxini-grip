@@ -1,0 +1,35 @@
+{
+  "schema": "paxini_tacnet91_v1",
+  "model_generation": 1,
+  "class_names": [
+    "fresh_soft_bread",
+    "non_bread"
+  ],
+  "display_names": {
+    "fresh_soft_bread": "Fresh Soft Bread",
+    "non_bread": "Non-Bread (Reject)"
+  },
+  "qa_status_map": {
+    "fresh_soft_bread": "PASS",
+    "non_bread": "REJECT"
+  },
+  "spoken_templates": {
+    "fresh_soft_bread": "Fresh Soft Bread! {confidence_pct:.0f} percent sure \u2014 {compliance:.0f} compliance and {springback:.0f} percent bounce-back.",
+    "non_bread": "Not bread! {confidence_pct:.0f} percent sure \u2014 tactile compliance {compliance:.0f} does not match soft bread."
+  },
+  "total_episodes": 72,
+  "holdout_accuracy": 0.8488,
+  "accuracy_history": [
+    {
+      "generation": 1,
+      "holdout_accuracy": 0.8488,
+      "vote3_holdout_accuracy": 0.8964,
+      "total_episodes": 72,
+      "classes": [
+        "fresh_soft_bread",
+        "non_bread"
+      ]
+    }
+  ],
+  "ablation": {}
+}

@@ -18,7 +18,7 @@ Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **
 | **Reproduce full GPU training + TabPFN-v2 / Chronos benchmark** | Click [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb) → **Runtime → Run all** *(auto-pulls public HF dataset, no Drive access needed)* |
 | **Verify exact holdout accuracy & `0.14 ms` CPU latency locally** | `.venv/bin/python scripts/gen3_boost.py eval` *(auto-downloads public `391`-ep HF zip)* |
 | **Watch real 91 Hz 340-taxel 3D fingertip domes in Rerun** | `.venv/bin/python scripts/gen3_boost.py replay` *(auto-downloads + opens Rerun)* |
-| **Run all 172 repo policy, parity & unit tests** | `.venv/bin/python scripts/verify_repo.py` |
+| **Run all 178 repo policy, parity & unit tests** | `.venv/bin/python scripts/verify_repo.py` |
 
 ---
 
@@ -160,7 +160,25 @@ Run **[notebooks/train_paper_bag_joint_gen2.ipynb](notebooks/train_paper_bag_joi
 paxini-grip replay-dataset data/datasets/pretzel_vs_fake --spawn
 ```
 
-### 6. Gen-3 Boost & Offline Holdout Evaluation
+### 6. Gen-4 Active Tactile Exploration (Multi-Point + Surface Slide + 4-Finger Validation)
+Collect structured multi-region + surface-slide explorations (grouped under `sample_id` + `exploration_id`, preserving individual `.npz` touches and 4-finger spatial/timing kinematics), run the active exploration Blind Challenge in **Learning** or **Frozen Evaluation** mode, and compare 2-finger vs 4-finger performance (Experiments A–E):
+```bash
+# 1. Guided object-level collection (e.g., baguette, toast, croissant, pretzel)
+paxini-grip collect-explore \
+  --label croissant --sample-id croissant_C --explorations 5 \
+  --operator-id yc --calibrate --audio --spawn
+
+# 2. Active Exploration Blind Challenge — Learning Mode (adapts across entire exploration)
+paxini-grip challenge --explore --mode learn --blind --calibrate --audio --spawn
+
+# 3. Active Exploration Blind Challenge — Frozen Evaluation Mode (zero weight drift + live Accuracy/Macro-F1)
+paxini-grip challenge --explore --mode eval --blind --calibrate --audio --spawn
+
+# 4. Run 2-Finger vs 4-Finger & Active Exploration Validation Matrix (Experiments A-E)
+.venv/bin/python scripts/eval_gen4_matrix.py
+```
+
+### 7. Gen-3 Boost & Offline Holdout Evaluation
 ```bash
 # Audit thin-class gaps (stale_baguette, water_bottle, pretzel)
 .venv/bin/python scripts/gen3_boost.py plan

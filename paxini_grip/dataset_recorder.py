@@ -174,19 +174,21 @@ class VisuoTactileDatasetRecorder:
 
         self.episode_count = ep_num
         self.total_frames += t_len
-        self._episodes_index.append(
-            {
-                "episode_id": ep_id,
-                "object_label": clean_meta.get("object_label", "Bread"),
-                "qa_code": clean_meta.get("qa_code", "UNKNOWN"),
-                "local_state": clean_meta.get("local_state", "unknown"),
-                "n_frames": t_len,
-                "duration_s": clean_meta["duration_s"],
-                "aruco_tracked": bool(clean_meta.get("aruco_tracked", False)),
-                "npz_file": clean_meta["npz_file"],
-                "meta_file": f"episodes/{ep_id}_meta.json",
-            }
-        )
+        index_entry: Dict[str, object] = {
+            "episode_id": ep_id,
+            "object_label": clean_meta.get("object_label", "Bread"),
+            "qa_code": clean_meta.get("qa_code", "UNKNOWN"),
+            "local_state": clean_meta.get("local_state", "unknown"),
+            "n_frames": t_len,
+            "duration_s": clean_meta["duration_s"],
+            "aruco_tracked": bool(clean_meta.get("aruco_tracked", False)),
+            "npz_file": clean_meta["npz_file"],
+            "meta_file": f"episodes/{ep_id}_meta.json",
+        }
+        for opt_key in ("sample_id", "exploration_id", "step_index", "region", "action_type", "operator_id"):
+            if opt_key in clean_meta and clean_meta[opt_key] not in (None, ""):
+                index_entry[opt_key] = clean_meta[opt_key]
+        self._episodes_index.append(index_entry)
         self._write_manifest()
         return clean_meta
 

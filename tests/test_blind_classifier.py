@@ -1130,3 +1130,203 @@ class TestColabNotebook:
             assert cmd in txt, f"Operator guide missing command documentation: {cmd}"
 
 
+# ---------------------------------------------------------------------------
+# 8. Gen-4 Active Tactile Exploration, Slide Guard, Frozen Eval & A-E Matrix
+# ---------------------------------------------------------------------------
+
+
+class TestGen4ActiveExploration:
+    def test_exploration_plans_cover_core_objects_and_surface_slides(self):
+        from paxini_grip.blind_classifier import get_exploration_plan
+
+        for obj in ("baguette", "toast", "croissant", "pretzel"):
+            plan = get_exploration_plan(obj)
+            assert len(plan) >= 4
+            actions = [act for _, act, _ in plan]
+            assert "squeeze" in actions and "slide" in actions
+        # Generic fallback for novel objects
+        generic = get_exploration_plan("mystery_widget")
+        assert len(generic) >= 3 and any(act == "slide" for _, act, _ in generic)
+
+    def test_slide_aware_bag_entry_guard_and_4f_kinematics(self):
+        from paxini_grip.blind_classifier import evaluate_bag_entry_guard
+
+        # Build a gentle surface-slide episode (Fz ~ 0.60 N, Fxy ~ 0.45 N)
+        t_len = 80
+        ts = np.linspace(0.0, 0.9, t_len, dtype=np.float64)
+        env = np.sin(np.linspace(0.0, np.pi, t_len))
+        wr = np.zeros((t_len, 4, 3), dtype=np.float32)
+        tax = np.zeros((t_len, 4, 85, 3), dtype=np.float32)
+        met = np.zeros((t_len, 4, 3), dtype=np.float32)
+        # Stagger finger contact onset across the 4 fingers to exercise finger_onset_lag_s
+        for fi, shift in enumerate((0, 6, 12, 18)):
+            e_f = np.roll(env, shift)
+            e_f[:shift] = 0.0
+            wr[:, fi, 2] = (0.60 + 0.05 * fi) * e_f
+            wr[:, fi, 0] = (0.45 + 0.04 * fi) * e_f
+            met[:, fi, 0] = (30.0 + 6.0 * fi) * e_f
+            met[:, fi, 1] = 18.0 * e_f
+            met[:, fi, 2] = (0.45 + 0.04 * fi) * e_f
+            tax[:, fi, :10, 2] = np.round(4.0 * e_f)[:, None]
+
+        ep_slide = extract_episode_tensors(ts, tax, wr, met, finger_names=["Thumb", "Index", "Middle", "Little"])
+        # Slide guard accepts gentle normal force + real tangential shear
+        g_slide = evaluate_bag_entry_guard(ep_slide, action_type="slide")
+        assert g_slide.accepted is True
+        # Squeeze guard rejects the same gentle 0.60 N touch (< 0.85 N default squeeze minimum)
+        g_squeeze = evaluate_bag_entry_guard(ep_slide, action_type="squeeze")
+        assert g_squeeze.accepted is False
+
+        # Low-shear gentle brush is rejected even under slide mode
+        wr_weak = wr.copy()
+        wr_weak[:, :, 0] *= 0.08
+        met_weak = met.copy()
+        met_weak[:, :, 2] *= 0.08
+        ep_brush = extract_episode_tensors(ts, tax, wr_weak, met_weak)
+        assert evaluate_bag_entry_guard(ep_brush, action_type="slide").accepted is False
+
+        # 4-finger kinematic summaries are finite and non-zero for staggered 4F press
+        assert ep_slide.summary["peak_fxy_n"] > 0.40
+        assert ep_slide.summary["finger_onset_lag_s"] > 0.05
+        assert ep_slide.summary["finger_area_cv"] > 0.0
+        assert ep_slide.summary["finger_shear_cv"] > 0.0
+
+    def test_active_exploration_adaptive_slide_and_atomic_update(self):
+        from paxini_grip.blind_classifier import (
+            ActiveExplorationSession,
+            BlindPrediction,
+            OnlineRecursiveAdapter,
+            TacNet91Hz,
+        )
+
+        def _mk_pred(cls: str, p_a: float, p_b: float, ood_d: float = 3.0) -> BlindPrediction:
+            probs = {
+                "flaky_croissant": p_a,
+                "fresh_soft_bun": p_b,
+                "fake_foam": max(0.0, 1.0 - p_a - p_b),
+            }
+            return BlindPrediction(
+                predicted_class=cls,
+                display_name=cls,
+                confidence=probs[cls],
+                probabilities=probs,
+                qa_status="PASS",
+                ood_distance=ood_d,
+                ood_threshold=10.0,
+                is_ood=False,
+                embedding=np.ones((EMBED_DIM,), dtype=np.float32),
+                summary={"compliance_mm2_per_n": 24.0, "peak_fz_n": 2.4},
+                spoken_text="test",
+                source="tacnet91",
+            )
+
+        ts, tax, wr, met, names = _make_synthetic_episode(n_fingers=4, loading_drops=2, seed=401)
+        ep = extract_episode_tensors(ts, tax, wr, met, finger_names=names)
+
+        # Low-confidence after min_touches=2 triggers adaptive surface-slide request
+        sess = ActiveExplorationSession(min_touches=2, max_touches=4, min_confidence=0.60, min_margin_pp=15.0)
+        st1 = sess.add_observation(ep, _mk_pred("flaky_croissant", 0.46, 0.44), timestamp_s=1.0, action_type="squeeze")
+        assert st1.is_complete is False and st1.needs_more_exploration is False
+        st2 = sess.add_observation(ep, _mk_pred("fresh_soft_bun", 0.45, 0.47), timestamp_s=2.2, action_type="squeeze")
+        assert st2.is_complete is False
+        assert st2.needs_more_exploration is True
+        assert st2.next_action == "slide"
+        # Adding a high-confidence slide resolves exploration immediately
+        st3 = sess.add_observation(ep, _mk_pred("flaky_croissant", 0.92, 0.05), timestamp_s=3.5, action_type="slide")
+        assert st3.is_complete is True
+        assert st3.used_retry is True
+        assert st3.fused_prediction.predicted_class == "flaky_croissant"
+        assert st3.fused_prediction.confidence > 0.60
+
+        # Atomic multi-touch update_exploration + single undo() reverts all touches at once
+        backbone = TacNet91Hz.create_bootstrap_model()
+        adapter = OnlineRecursiveAdapter(backbone)
+        assert adapter.online_updates == 0
+        n_upd = adapter.update_exploration([ep, ep, ep], "flaky_croissant", trust_tier="GOLD", was_correction=True)
+        assert n_upd == 3
+        assert adapter.online_updates == 3
+        assert adapter.undo() is True
+        assert adapter.online_updates == 0
+
+    def test_evaluation_tracker_and_gen4_manifest_and_matrix(self, tmp_path: Path):
+        from paxini_grip.blind_classifier import (
+            EvaluationSessionTracker,
+            TacNet91Hz,
+            merge_and_export_colab_bundle,
+        )
+        from paxini_grip.dataset_recorder import VisuoTactileDatasetRecorder
+        from scripts.eval_gen4_matrix import format_matrix_markdown, run_gen4_validation_matrix
+
+        # 1. EvaluationSessionTracker exact metrics
+        tr = EvaluationSessionTracker()
+        tr.record(true_label="croissant", predicted_label="croissant", confidence=0.85, recognition_time_s=2.0, n_touches=3, used_retry=False)
+        tr.record(true_label="croissant", predicted_label="toast", confidence=0.52, recognition_time_s=4.0, n_touches=4, used_retry=True)
+        tr.record(true_label="toast", predicted_label="toast", confidence=0.90, recognition_time_s=2.0, n_touches=3, used_retry=False)
+        tr.record(true_label="toast", predicted_label="toast", confidence=0.40, recognition_time_s=3.0, n_touches=3, used_retry=False, is_ood=True)
+        sm = tr.summary()
+        assert sm["n_trials"] == 4
+        assert sm["correct"] == 2
+        assert sm["accuracy"] == pytest.approx(0.50)
+        assert sm["mean_touches"] == pytest.approx(3.25)
+        assert sm["mean_recognition_time_s"] == pytest.approx(2.75)
+        assert sm["retry_rate"] == pytest.approx(0.25)
+
+        # 2. Dataset recorder -> Colab bundle preserves Gen-4 exploration metadata & runs A-E matrix
+        ds_dir = tmp_path / "gen4_ds"
+        rec = VisuoTactileDatasetRecorder(
+            ds_dir,
+            task="gen4_active_exploration",
+            finger_names=("Thumb-Tip", "Index-Tip", "Middle-Tip", "Little-Tip"),
+        )
+        for cls_i, cls_name in enumerate(("flaky_croissant", "fake_foam")):
+            for spec_i, sid in enumerate((f"{cls_name}_A", f"{cls_name}_B")):
+                for step_i in range(1, 4):
+                    ts, tax, wr, met, names = _make_synthetic_episode(
+                        n_fingers=4,
+                        loading_drops=(3 if cls_name == "flaky_croissant" else 0),
+                        seed=500 + cls_i * 50 + spec_i * 10 + step_i,
+                    )
+                    rec.save_episode(
+                        timestamps_s=ts,
+                        taxels_seq=tax,
+                        wrench_seq=wr,
+                        metrics_seq=met,
+                        metadata={
+                            "object_label": cls_name,
+                            "qa_code": "PASS" if cls_name == "flaky_croissant" else "DECOY",
+                            "sample_id": sid,
+                            "trust_tier": "GOLD",
+                            "exploration_id": f"{sid}_exp01",
+                            "step_index": step_i,
+                            "region": "outer_crust" if step_i < 3 else "surface_slide",
+                            "action_type": "squeeze" if step_i < 3 else "slide",
+                            "operator_id": f"op_{spec_i + 1}",
+                        },
+                    )
+
+        zip_out = tmp_path / "gen4_bundle.zip"
+        merge_and_export_colab_bundle([ds_dir], zip_out, test_fraction=0.5, seed=7)
+
+        import zipfile as _zf
+
+        with _zf.ZipFile(zip_out, "r") as zf:
+            manifest = json.loads(zf.read("merged_manifest.json"))
+        eps = manifest["episodes"]
+        assert len(eps) == 12
+        assert all(e["exploration_id"].endswith("_exp01") for e in eps)
+        assert any(e["action_type"] == "slide" for e in eps)
+        assert {e["operator_id"] for e in eps} == {"op_1", "op_2"}
+
+        # 3. Run Gen-4 A-E Validation Matrix end-to-end on the synthetic 4F exploration bundle
+        model_p = tmp_path / "boot_tacnet.npz"
+        TacNet91Hz.create_bootstrap_model().save(model_p)
+        report = run_gen4_validation_matrix(model_p, zip_out, split="test", min_touches=2, max_touches=3)
+        assert report["audit"]["specimen_leakage_count"] == 0
+        assert report["audit"]["n_native_4f_episodes"] == report["audit"]["n_episodes"]
+        assert [row["experiment"] for row in report["experiments"]] == ["A", "B", "C", "D", "E"]
+        md = format_matrix_markdown(report)
+        assert "## Paxini Gen-4 Validation Matrix" in md
+        assert "| **E** | 4 |" in md
+
+
+

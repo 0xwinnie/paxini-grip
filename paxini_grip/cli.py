@@ -389,6 +389,32 @@ def cmd_collect_bag(a):
         sys.exit(rc)
 
 
+def cmd_collect_explore(a):
+    from . import challenge_runner
+
+    ports = [s.strip() for s in a.ports.split(",") if s.strip()] if a.ports else None
+    rc = challenge_runner.run_collect_explore(
+        label=a.label,
+        sample_id=a.sample_id,
+        explorations=a.explorations,
+        out_dir=a.out,
+        operator_id=a.operator,
+        ports=ports,
+        baud=a.baud,
+        calibrate=a.calibrate,
+        camera_index=a.camera,
+        threshold_n=a.threshold_n,
+        threshold_lsb=a.threshold_lsb,
+        sensor_part=a.sensor_part,
+        audio=a.audio,
+        no_viewer=a.no_viewer,
+        spawn=a.spawn,
+        auto_tare=not a.no_auto_tare,
+    )
+    if rc:
+        sys.exit(rc)
+
+
 def cmd_export_colab(a):
     from .blind_classifier import merge_and_export_colab_bundle
 
@@ -443,6 +469,10 @@ def cmd_challenge(a):
         min_confidence=a.min_confidence,
         min_margin_pp=a.min_margin,
         telemetry_log_path=a.telemetry_log,
+        mode=a.mode,
+        explore=a.explore,
+        min_touches=a.min_touches,
+        max_touches=a.max_touches,
     )
     if rc:
         sys.exit(rc)
@@ -837,6 +867,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_collect_bag)
 
     p = sub.add_parser(
+        "collect-explore",
+        help="guided Gen-4 object-level active exploration collector (multi-region squeezes + surface slides, 2F or 4F)",
+    )
+    p.add_argument("--label", required=True, help="target object label (e.g. baguette, toast, croissant, pretzel, fake_foam, human_hand)")
+    p.add_argument("--sample-id", default=None, help="physical specimen ID for honest train/test grouping (auto if omitted)")
+    p.add_argument("--explorations", type=int, default=5, help="number of complete multi-region explorations to collect (default: 5)")
+    p.add_argument("--out", type=Path, default=Path("data/datasets/paper_bag_gen4"), help="output dataset directory")
+    p.add_argument("--operator", default="", help="operator name for cross-operator validation tracking")
+    p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
+    p.add_argument("--baud", type=int, default=921600)
+    p.add_argument("--calibrate", action="store_true", help="zero all connected boards before capture")
+    p.add_argument("--camera", type=int, nargs="?", const=0, default=None, help="optional webcam index for RGB keyframes")
+    p.add_argument("--threshold-n", type=float, default=0.35, help="normal force Fz activation threshold in Newtons")
+    p.add_argument("--threshold-lsb", type=int, default=3, help="per-taxel Fz LSB activation threshold")
+    p.add_argument("--sensor-part", default=None, help="override 3D dome layout (default: PXSR-STDDP03E for 85-pt)")
+    p.add_argument("--audio", action="store_true", help="play non-blocking macOS chimes & voice prompts")
+    p.add_argument("--no-viewer", action="store_true", help="skip launching/connecting Rerun viewer")
+    p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
+    p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove drift auto-tare")
+    p.set_defaults(func=cmd_collect_explore)
+
+    p = sub.add_parser(
         "export-colab",
         help="merge, deduplicate, weight, and zip tactile datasets + locked benchmark split for Colab TacNet91Hz training",
     )
@@ -898,6 +950,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-confidence", type=float, default=0.50, help="minimum top-1 probability (0..1) before flagging UNCERTAIN (default: 0.50)")
     p.add_argument("--min-margin", type=float, default=10.0, help="minimum top-1 vs top-2 margin in percentage points before flagging UNCERTAIN (default: 10.0)")
     p.add_argument("--telemetry-log", type=Path, default=None, help="optional JSONL path for automatic per-squeeze telemetry logging")
+    p.add_argument("--mode", choices=["learn", "eval"], default="learn", help="learn (live Tier-1 adaptation) or eval (strictly frozen model scoreboard)")
+    p.add_argument("--explore", action="store_true", help="enable Gen-4 Active Tactile Exploration mode (multi-point + adaptive surface slide)")
+    p.add_argument("--min-touches", type=int, default=3, help="minimum touches per exploration in --explore mode (default: 3)")
+    p.add_argument("--max-touches", type=int, default=5, help="maximum touches per exploration when confidence is low (default: 5)")
     p.set_defaults(func=cmd_challenge)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")

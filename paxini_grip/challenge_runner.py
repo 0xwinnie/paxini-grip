@@ -27,12 +27,16 @@ import numpy as np
 
 from .blind_classifier import (
     DEFAULT_QA_STATUS_MAP,
+    ActiveExplorationSession,
     BlindPrediction,
     EpisodeTensors,
+    EvaluationSessionTracker,
+    ExplorationStatus,
     OnlineRecursiveAdapter,
     TacNet91Hz,
     evaluate_bag_entry_guard,
     extract_episode_tensors,
+    get_exploration_plan,
 )
 from .dataset_recorder import VisuoTactileDatasetRecorder
 from .rerun_ui import (
@@ -762,14 +766,30 @@ def _format_reveal_markdown(
     runner_up: str = "",
     gap_pp: float = 0.0,
     sensor_faults: Sequence[str] = (),
+    mode: str = "learn",
+    exploration_status: Optional[ExplorationStatus] = None,
+    eval_summary: Optional[Dict[str, object]] = None,
 ) -> str:
     lines: List[str] = []
     if is_blind:
         lines.append(f"🔴 **{BLIND_BANNER_TEXT}**")
     else:
         lines.append("🟢 **CAMERA LIVE — SILVER CROSS-MODAL TEACHER ARMED**")
+    if str(mode).lower() == "eval":
+        lines.append("🧪 **MODE: EVALUATION (FROZEN MODEL — ZERO ONLINE ADAPTATION)**")
+    else:
+        lines.append("🎓 **MODE: LEARNING (LIVE TIER-1 ADAPTATION ENABLED)**")
     if sensor_faults:
         lines.append(f"⚠️ **SENSOR FAULT MASKED:** `{', '.join(sensor_faults)}` (25.5 N FPC saturation — check ribbon cable)")
+
+    if exploration_status is not None and not exploration_status.is_complete:
+        prog_filled = int(round(10.0 * min(1.0, exploration_status.n_touches / max(1, exploration_status.min_touches))))
+        prog_bar = "█" * prog_filled + "░" * (10 - prog_filled)
+        lines.extend([
+            "",
+            f"### 🧭 Active Exploration `{exploration_status.exploration_id}` — `{exploration_status.n_touches}/{exploration_status.min_touches}` (max `{exploration_status.max_touches}`) `{prog_bar}`",
+            f"**Next Step (`{exploration_status.next_region}` · `{exploration_status.next_action.upper()}`):** {exploration_status.next_prompt}",
+        ])
 
     if enroll_state is not None:
         e_name, e_done, e_total = enroll_state
@@ -817,13 +837,27 @@ def _format_reveal_markdown(
         ])
         if pending_feedback:
             lines.append("")
-            lines.append("⏳ **Awaiting 1-Key Feedback:** Press `Enter`/`y` to confirm `GOLD`, or `1`-`9` to correct (`weight=2.0`).")
+            if str(mode).lower() == "eval":
+                lines.append("🧪 **Log Ground Truth (Frozen Eval):** Press `Enter`/`y` if correct, or `1`-`9` for true class.")
+            else:
+                lines.append("⏳ **Awaiting 1-Key Feedback:** Press `Enter`/`y` to confirm `GOLD`, or `1`-`9` to correct (`weight=2.0`).")
     else:
         lines.extend([
             "",
-            "## 🖐️ Reach Into the Paper Bag & Squeeze",
-            "Deliberately squeeze any mystery object (~0.8–1.5 s, ≥ 1.0 N) and release.",
+            "## 🖐️ Reach Into the Paper Bag & Explore",
+            "Deliberately squeeze or slide across any mystery object (~0.8–1.5 s) and release.",
             "Brief paper-bag wall brushes are automatically ignored by the Bag-Entry Guard.",
+        ])
+
+    if eval_summary and int(eval_summary.get("n_trials", 0)) > 0:
+        lines.extend([
+            "",
+            "### 🧪 Frozen Evaluation Scoreboard",
+            f"**Trials:** `{eval_summary['n_trials']}` · "
+            f"**Accuracy:** `{float(eval_summary['accuracy']) * 100:.1f}%` · "
+            f"**Macro-F1:** `{float(eval_summary['macro_f1']) * 100:.1f}%` · "
+            f"**Mean Time:** `{float(eval_summary['mean_recognition_time_s']):.2f}s` · "
+            f"**Retry Rate:** `{float(eval_summary['retry_rate']) * 100:.1f}%`",
         ])
 
     if status_banner:
@@ -831,10 +865,15 @@ def _format_reveal_markdown(
 
     # 1-Key Controls Legend with class indices
     lines.extend(["", "### 1-Key Stage Controls"])
-    lines.append("- `Enter` / `y` — Confirm last touch (`GOLD`, weight `1.0`)")
-    lines.append("- `1`-`9` — Correct to class below (`GOLD`, weight `2.0`)")
-    lines.append("- `n` — Teach brand-new object in **3 touches** live")
-    lines.append("- `u` — Undo last online update · `q` — Save & quit")
+    if str(mode).lower() == "eval":
+        lines.append("- `Enter` / `y` — Mark prediction **CORRECT** (scores frozen eval, no weight update)")
+        lines.append("- `1`-`9` — Record **TRUE CLASS** (scores frozen eval, no weight update)")
+        lines.append("- `r` — Reset current exploration · `q` — Print summary & quit")
+    else:
+        lines.append("- `Enter` / `y` — Confirm exploration (`GOLD`, weight `1.0`)")
+        lines.append("- `1`-`9` — Correct entire exploration to class below (`GOLD`, weight `2.0`)")
+        lines.append("- `n` — Teach brand-new object in **3 touches** live · `r` — Reset exploration")
+        lines.append("- `u` — Undo last online update · `q` — Save & quit")
     lines.append("")
     class_legend = " · ".join(
         f"`[{i + 1}]` {display_names.get(c, c)}"
@@ -1413,6 +1452,356 @@ def run_collect_bag(
 
 
 # ---------------------------------------------------------------------------
+# 8b. `paxini-grip collect-explore` — Gen-4 Object-Level Active Exploration Collector
+# ---------------------------------------------------------------------------
+
+
+def run_collect_explore(
+    *,
+    label: str,
+    sample_id: Optional[str] = None,
+    explorations: int = 5,
+    out_dir: Path = Path("data/datasets/paper_bag_gen4"),
+    operator_id: str = "",
+    ports: Optional[List[str]] = None,
+    baud: int = 921600,
+    calibrate: bool = False,
+    camera_index: Optional[int] = None,
+    threshold_n: float = 0.35,
+    threshold_lsb: int = 3,
+    sensor_part: Optional[str] = None,
+    audio: bool = False,
+    no_viewer: bool = False,
+    spawn: bool = False,
+    auto_tare: bool = True,
+) -> int:
+    """Guided Gen-4 object-level collector capturing multi-region squeezes + surface slides.
+
+    Groups all touchpoints of one exploration under the same ``sample_id`` and
+    ``exploration_id`` while preserving every individual ``.npz`` recording with its
+    ``region``, ``action_type`` (``squeeze`` | ``slide``), and ``step_index``.
+    Works seamlessly on 2-finger (170 taxels / 510 ch) or 4-finger (340 taxels / 1,020 ch) gloves.
+    """
+    plan = get_exploration_plan(label)
+    n_explorations = max(1, int(explorations))
+    steps_per_exp = len(plan)
+    total_target = n_explorations * steps_per_exp
+    sid = str(sample_id).strip() if sample_id else f"{label}_{time.strftime('%Y%m%d_%H%M%S')}"
+    op_id = str(operator_id or os.environ.get("USER", "operator")).strip()
+
+    rr = None
+    if not no_viewer:
+        rr, _ = _import_rerun()
+
+    workers: List[_BoardWorker] = []
+    cam_worker: Optional[WebcamVisionWorker] = None
+    announcer = SpeechAnnouncer(enabled=audio)
+    collected = 0
+    rejected = 0
+
+    try:
+        workers, all_names, finger_specs, finger_binding, coords_by_name, normals_by_name, n_pts_by_name = (
+            _setup_hardware_session(ports=ports, baud=baud, calibrate=calibrate, sensor_part=sensor_part)
+        )
+        n_fingers = len(all_names)
+        n_taxels_total = sum(n_pts_by_name.values())
+        print(
+            f"\n[collect-explore] Label={label!r} | sample_id={sid!r} | operator={op_id!r} | "
+            f"explorations={n_explorations} x {steps_per_exp} steps = {total_target} touches"
+        )
+        print(
+            f"                  Hardware: {n_fingers} fingers x 85 pts = {n_taxels_total} taxels "
+            f"({n_taxels_total * 3} 3-axis channels) | out={out_dir}"
+        )
+
+        if camera_index is not None:
+            cam_worker = WebcamVisionWorker(
+                camera_index=camera_index,
+                api_key=None,
+                model_name=DEFAULT_GEMINI_MODEL,
+                vlm_interval_s=9999.0,
+            ).start()
+            print(f"Camera {camera_index} active for exploration keyframes.")
+
+        recorder = VisuoTactileDatasetRecorder(
+            root_dir=Path(out_dir),
+            finger_names=all_names,
+            n_taxels=max(n_pts_by_name.values(), default=85),
+            task="gen4_active_exploration",
+        )
+        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
+
+        if rr is not None:
+            _connect_or_spawn_rerun(rr, "paxini_collect_explore", spawn=spawn, no_viewer=False)
+            rr.send_blueprint(
+                build_collect_blueprint(finger_specs, has_camera=(cam_worker is not None)),
+                make_active=True,
+                make_default=True,
+            )
+            rr.set_time("session_s", duration=0.0)
+            palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
+            for idx, (name, slug) in enumerate(finger_specs):
+                col = palette[idx % len(palette)]
+                rr.log(f"signals/fz/{slug}", rr.SeriesLines(colors=col, names=f"F{idx+1} {name} Fz", widths=2.0), static=True)
+                rr.log(f"signals/shear/{slug}", rr.SeriesLines(colors=col, names=f"F{idx+1} {name} Fxy", widths=1.6), static=True)
+                rr.log(
+                    f"sensor/{slug}/surface/shell",
+                    rr.Points3D(positions=coords_by_name[name], colors=[(34, 72, 78)] * len(coords_by_name[name]), radii=0.22),
+                    static=True,
+                )
+
+        metrics_by_name: Dict[str, Dict[str, float]] = {}
+        for name, slug in finger_specs:
+            zero_pts = [(0, 0, 0)] * n_pts_by_name[name]
+            m = compute_contact_metrics(coords_by_name[name], 0.0, 0.0, 0.0, zero_pts, n_pts_by_name[name])
+            metrics_by_name[name] = m
+            if rr is not None:
+                log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, zero_pts, show_arrows=True)
+
+        exp_idx = 0
+        step_idx = 0
+        recent_rows: List[Dict[str, object]] = []
+        last_event = f"Start Exploration 1/{n_explorations}: [{plan[0][0]} · {plan[0][1].upper()}] {plan[0][2]}"
+        print(f"  >> {last_event}")
+        announcer.speak(f"Exploration 1. {plan[0][2]}")
+
+        def _update_explore_progress(t_sec: float) -> None:
+            if rr is None:
+                return
+            rr.set_time("session_s", duration=t_sec)
+            cur_reg, cur_act, cur_instr = plan[min(step_idx, steps_per_exp - 1)]
+            exp_id_cur = f"{sid}_exp{exp_idx + 1:02d}"
+            checklist_lines = [
+                f"## Gen-4 Active Exploration Collector (`GOLD`)",
+                f"**Object:** `{label}` · **Sample:** `{sid}` · **Operator:** `{op_id}`",
+                f"**Exploration:** `{exp_idx + 1}/{n_explorations}` (`{exp_id_cur}`) · **Total:** `{collected}/{total_target}` · Rejected: `{rejected}`",
+                f"**Active Glove:** `{n_fingers} fingers` ({n_taxels_total} taxels · {n_taxels_total * 3} 3-axis ch)",
+                "",
+                "### Current Exploration Checklist",
+            ]
+            for si, (r_name, a_type, instr) in enumerate(plan):
+                mark = "✅" if si < step_idx else ("👉" if si == step_idx else "⬜")
+                checklist_lines.append(f"- {mark} Step {si + 1}: **`{r_name}`** (`{a_type.upper()}`) — {instr}")
+            checklist_lines.extend(["", f"**Status:** {last_event}"])
+            if recent_rows:
+                checklist_lines.extend([
+                    "",
+                    "| Ep | Exp | Region | Action | Peak Fz | Peak Fxy | Comp | Lag |",
+                    "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+                ])
+                for r in reversed(recent_rows[-6:]):
+                    checklist_lines.append(
+                        f"| `{r['ep_id']}` | `{r['exp_id'].split('_')[-1]}` | `{r['region']}` | `{r['action']}` | "
+                        f"`{r['fz']:.2f}N` | `{r['fxy']:.2f}N` | `{r['comp']:.0f}` | `{r['lag']:.2f}s` |"
+                    )
+            rr.log("collect/progress", rr.TextDocument("\n".join(checklist_lines), media_type="text/markdown"))
+
+        _update_explore_progress(0.0)
+
+        was_active: Dict[str, bool] = {n: False for n in all_names}
+        in_contact = False
+        contact_start_t = 0.0
+        release_start_t: Optional[float] = None
+        ep_ts: List[float] = []
+        ep_taxels: List[List[List[Tuple[int, int, int]]]] = []
+        ep_wrench: List[List[Tuple[float, float, float]]] = []
+        ep_metrics: List[List[Tuple[float, float, float]]] = []
+        ep_kf_start: Optional[np.ndarray] = None
+        ep_kf_peak: Optional[np.ndarray] = None
+        ep_kf_peak_fz = 0.0
+        latest_cam_bgr: Optional[np.ndarray] = None
+        last_cam_seq = -1
+        last_seqs = [-1] * len(workers)
+        t0 = time.monotonic()
+
+        while collected < total_target:
+            snaps = [w.snapshot() for w in workers]
+            if all(s[0] == prev for s, prev in zip(snaps, last_seqs)):
+                time.sleep(0.004)
+                continue
+            last_seqs = [s[0] for s in snaps]
+            t_now = time.monotonic() - t0
+            cur_reg, cur_act, cur_instr = plan[step_idx]
+            is_slide_step = (cur_act == "slide")
+
+            if cam_worker is not None:
+                c_seq, c_frame, _ = cam_worker.latest()
+                if c_frame is not None and c_seq != last_cam_seq:
+                    last_cam_seq = c_seq
+                    latest_cam_bgr = c_frame
+                    if rr is not None:
+                        rr.set_time("session_s", duration=t_now)
+                        rr.log("collect/camera/frame", rr.Image(c_frame[:, :, ::-1]))
+
+            if rr is not None:
+                rr.set_time("session_s", duration=t_now)
+
+            currently_active: List[str] = []
+            frame_forces: Dict[str, Tuple[float, float, float]] = {}
+            frame_pts: Dict[str, List[Tuple[int, int, int]]] = {}
+
+            for name, slug in finger_specs:
+                w, raw_mod = finger_binding[name]
+                _, forces, dist = snaps[w.board_idx]
+                rfx, rfy, rfz = forces.get(raw_mod, (0.0, 0.0, 0.0))
+                fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
+                pts = dist.get(raw_mod, [])
+                frame_forces[name] = (fx, fy, fz)
+                frame_pts[name] = pts
+                # Allow gentler normal force threshold during surface-slide steps
+                step_thr_n = min(threshold_n, 0.25) if is_slide_step else threshold_n
+                is_active = is_fingertip_contact(
+                    fz,
+                    pts,
+                    threshold_n=step_thr_n,
+                    threshold_lsb=threshold_lsb,
+                    holding=was_active[name],
+                    relaxed=is_slide_step,
+                )
+                if is_active:
+                    currently_active.append(name)
+                if rr is not None:
+                    rr.log(f"signals/fz/{slug}", rr.Scalars(float(fz)))
+                    rr.log(f"signals/shear/{slug}", rr.Scalars(float(math.hypot(fx, fy))))
+                if is_active or was_active[name] or in_contact:
+                    m = compute_contact_metrics(coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name])
+                    metrics_by_name[name] = m
+                    if rr is not None and (is_active or was_active[name]):
+                        log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, pts, show_arrows=True)
+                was_active[name] = is_active
+
+            if currently_active:
+                release_start_t = None
+                if not in_contact:
+                    ep_ts, ep_taxels, ep_wrench, ep_metrics = [], [], [], []
+                    ep_kf_start = latest_cam_bgr.copy() if latest_cam_bgr is not None else None
+                    ep_kf_peak = ep_kf_start
+                    ep_kf_peak_fz = 0.0
+                    in_contact = True
+                    contact_start_t = t_now
+
+                if (t_now - contact_start_t) <= _COLLECT_LIMIT_S:
+                    row_tax, row_wr, row_met = [], [], []
+                    tick_max_fz = 0.0
+                    for name in all_names:
+                        fx, fy, fz = frame_forces[name]
+                        pts = frame_pts[name]
+                        m = metrics_by_name[name]
+                        row_tax.append([(int(p[0]), int(p[1]), int(p[2])) for p in pts])
+                        row_wr.append((float(fx), float(fy), float(fz)))
+                        row_met.append((float(m["area_mm2"]), float(m["peak_kpa"]), float(m["shear_n"])))
+                        if fz > tick_max_fz:
+                            tick_max_fz = float(fz)
+                    ep_ts.append(t_now)
+                    ep_taxels.append(row_tax)
+                    ep_wrench.append(row_wr)
+                    ep_metrics.append(row_met)
+                    if tick_max_fz > ep_kf_peak_fz and latest_cam_bgr is not None:
+                        ep_kf_peak_fz = tick_max_fz
+                        ep_kf_peak = latest_cam_bgr.copy()
+            elif in_contact:
+                if release_start_t is None:
+                    release_start_t = t_now
+                    continue
+                if t_now - release_start_t < _RELEASE_S:
+                    continue
+                in_contact = False
+                if release_start_t - contact_start_t > _COLLECT_LIMIT_S or len(ep_ts) < 5:
+                    rejected += 1
+                    last_event = "Contact too long or too short — retry this step cleanly."
+                    announcer.chime("reject")
+                    _update_explore_progress(t_now)
+                    continue
+
+                ep = extract_episode_tensors(ep_ts, ep_taxels, ep_wrench, ep_metrics, finger_names=all_names)
+                guard = evaluate_bag_entry_guard(ep, action_type=cur_act)
+                if not guard.accepted:
+                    rejected += 1
+                    last_event = f"Rejected [{cur_reg} · {cur_act}]: {guard.reason}"
+                    print(f"\n  [REJECT] {last_event}")
+                    announcer.chime("reject")
+                    _update_explore_progress(t_now)
+                    continue
+
+                exp_id_cur = f"{sid}_exp{exp_idx + 1:02d}"
+                kf_rel = latest_cam_bgr.copy() if latest_cam_bgr is not None else None
+                cap = _CapturedEpisode(
+                    timestamps_s=ep_ts,
+                    taxels_seq=ep_taxels,
+                    wrench_seq=ep_wrench,
+                    metrics_seq=ep_metrics,
+                    keyframes_bgr={"start": ep_kf_start, "peak": ep_kf_peak, "release": kf_rel},
+                    tensors=ep,
+                )
+                saved_meta = _save_captured_episode(
+                    recorder,
+                    cap,
+                    object_label=label,
+                    sample_id=sid,
+                    trust_tier="GOLD",
+                    was_correction=False,
+                    qa_code=DEFAULT_QA_STATUS_MAP.get(label, "PASS"),
+                    extra_meta={
+                        "exploration_id": exp_id_cur,
+                        "step_index": step_idx + 1,
+                        "region": cur_reg,
+                        "action_type": cur_act,
+                        "operator_id": op_id,
+                    },
+                )
+                collected += 1
+                ep_id_str = str(saved_meta["episode_id"])
+                recent_rows.append({
+                    "ep_id": ep_id_str,
+                    "exp_id": exp_id_cur,
+                    "region": cur_reg,
+                    "action": cur_act,
+                    "fz": ep.peak_fz_n,
+                    "fxy": ep.summary.get("peak_fxy_n", 0.0),
+                    "comp": ep.summary.get("compliance_mm2_per_n", 0.0),
+                    "lag": ep.summary.get("finger_onset_lag_s", 0.0),
+                })
+                print(
+                    f"\n  [SAVED {collected:02d}/{total_target}] {ep_id_str} | {exp_id_cur} step {step_idx + 1}/{steps_per_exp} "
+                    f"({cur_reg}/{cur_act}) | Fz={ep.peak_fz_n:.2f}N Fxy={ep.summary.get('peak_fxy_n', 0):.2f}N "
+                    f"comp={ep.summary.get('compliance_mm2_per_n', 0):.1f} lag={ep.summary.get('finger_onset_lag_s', 0):.2f}s"
+                )
+                announcer.chime("accept")
+
+                step_idx += 1
+                if step_idx >= steps_per_exp:
+                    step_idx = 0
+                    exp_idx += 1
+                    if collected < total_target:
+                        last_event = (
+                            f"Exploration {exp_idx} complete! Start Exploration {exp_idx + 1}/{n_explorations}: "
+                            f"[{plan[0][0]} · {plan[0][1].upper()}] {plan[0][2]}"
+                        )
+                        print(f"\n  === {last_event} ===")
+                        announcer.speak(f"Exploration {exp_idx} complete. Starting exploration {exp_idx + 1}.")
+                else:
+                    n_reg, n_act, n_instr = plan[step_idx]
+                    last_event = f"Next [{n_reg} · {n_act.upper()}]: {n_instr}"
+                    print(f"  >> {last_event}")
+                    if n_act == "slide":
+                        announcer.speak("Now slide gently across the surface.")
+                _update_explore_progress(t_now)
+
+        if collected >= total_target:
+            print(f"\n[collect-explore] Complete! Saved {collected} touches ({n_explorations} explorations) -> {out_dir}")
+            announcer.speak(f"Active exploration collection complete! {n_explorations} explorations recorded for {label}.")
+    except KeyboardInterrupt:
+        print(f"\n[collect-explore] Stopped early ({collected}/{total_target} saved in {out_dir}).")
+    finally:
+        announcer.close()
+        if cam_worker is not None:
+            cam_worker.close()
+        for w in workers:
+            w.close()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # 9. `paxini-grip challenge` — Live Paper-Bag Blindfold Challenge Runner
 # ---------------------------------------------------------------------------
 
@@ -1440,6 +1829,10 @@ def run_paper_bag_challenge(
     min_confidence: float = 0.50,
     min_margin_pp: float = 10.0,
     telemetry_log_path: Optional[Path] = None,
+    mode: str = "learn",
+    explore: bool = False,
+    min_touches: int = 3,
+    max_touches: int = 5,
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     model_p = Path(model_path)
@@ -1542,22 +1935,48 @@ def run_paper_bag_challenge(
             if rr is not None:
                 log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, zero_pts, show_arrows=show_arrows)
 
+        run_mode = str(mode or "learn").strip().lower()
+        if run_mode not in ("learn", "eval"):
+            run_mode = "learn"
+        is_eval_mode = (run_mode == "eval")
         is_blind_now = True if (blind or cam_worker is None) else False
         latest_pred: Optional[BlindPrediction] = None
         latest_uncertain = False
         latest_runner_up = ""
         latest_gap_pp = 0.0
         latest_faults: Tuple[str, ...] = ()
+        latest_explore_status: Optional[ExplorationStatus] = None
         last_captured: Optional[_CapturedEpisode] = None
+        last_exploration_caps: List[Tuple[_CapturedEpisode, str, str]] = []
+        active_explore_caps: List[Tuple[_CapturedEpisode, str, str]] = []
+        last_exploration_id = ""
+        last_trial_elapsed_s = 0.0
+        last_trial_touches = 1
+        last_trial_retry = False
         last_feedback_applied = True
         voter = MultiTouchVoter(required_votes=votes)
+        explorer = (
+            ActiveExplorationSession(
+                min_touches=min_touches,
+                max_touches=max_touches,
+                min_confidence=min_confidence,
+                min_margin_pp=min_margin_pp,
+            )
+            if explore
+            else None
+        )
+        eval_tracker = EvaluationSessionTracker() if is_eval_mode else None
         session_tag = time.strftime("%Y%m%d_%H%M%S")
         telem_path = (
             Path(telemetry_log_path)
             if telemetry_log_path is not None
-            else DEFAULT_CHALLENGE_LOG_DIR / f"challenge_{session_tag}.jsonl"
+            else DEFAULT_CHALLENGE_LOG_DIR / f"challenge_{run_mode}_{session_tag}.jsonl"
         )
-        status_banner = "Ready — squeeze any mystery object inside the paper bag!"
+        status_banner = (
+            f"Active Exploration ready ({min_touches}–{max_touches} touches): squeeze & slide across the mystery object!"
+            if explore
+            else "Ready — squeeze any mystery object inside the paper bag!"
+        )
         enroll_target_name: Optional[str] = None
         enroll_episodes: List[_CapturedEpisode] = []
         latest_cam_bgr: Optional[np.ndarray] = None
@@ -1583,6 +2002,9 @@ def run_paper_bag_challenge(
                         runner_up=latest_runner_up,
                         gap_pp=latest_gap_pp,
                         sensor_faults=latest_faults,
+                        mode=run_mode,
+                        exploration_status=latest_explore_status,
+                        eval_summary=(eval_tracker.summary() if eval_tracker is not None else None),
                     ),
                     media_type="text/markdown",
                 ),
@@ -1608,12 +2030,20 @@ def run_paper_bag_challenge(
                 rr.log("challenge/camera/frame", rr.Image(blind_img[:, :, ::-1]))
             _refresh_rerun_cards(0.0)
 
-        print("\n=== Paper-Bag Blindfolded Tactile Challenge LIVE ===")
+        print(f"\n=== Paper-Bag Blindfolded Tactile Challenge LIVE ({run_mode.upper()} MODE) ===")
+        mode_desc = (
+            f"Active Exploration ({min_touches}..{max_touches} touches + surface slide)"
+            if explore
+            else f"Votes: {voter.required_votes}"
+        )
         print(
-            f"Telemetry log: {telem_path} | Votes: {voter.required_votes} | "
+            f"Telemetry log: {telem_path} | {mode_desc} | "
             f"Certainty gate: conf>={min_confidence * 100:.0f}%, margin>={min_margin_pp:.0f}pp"
         )
-        print("Keys: [Enter/y] Confirm GOLD | [1-9] Correct (2x weight) | [n] 3-Touch New Object | [u] Undo | [q] Quit")
+        if is_eval_mode:
+            print("Keys [FROZEN EVAL]: [Enter/y] Mark Correct | [1-9] Record True Class | [r] Reset Exploration | [q] Summary & Quit")
+        else:
+            print("Keys [LEARN]: [Enter/y] Confirm GOLD | [1-9] Correct (2x weight) | [n] 3-Touch New Object | [r] Reset | [u] Undo | [q] Quit")
         for i, cls_name in enumerate(adapter.class_names[:9]):
             print(f"  [{i + 1}] {adapter.display_names.get(cls_name, cls_name)} ({cls_name})")
 
@@ -1647,56 +2077,158 @@ def run_paper_bag_challenge(
                     if ch in ("q", "Q"):
                         print("\n[challenge] Exiting cleanly...")
                         break
+                    elif ch in ("r", "R"):
+                        voter.reset()
+                        active_explore_caps = []
+                        latest_explore_status = None
+                        if explorer is not None:
+                            new_eid = explorer.start_new()
+                            status_banner = f"🔄 Started fresh exploration `{new_eid}` — touch & explore the new object!"
+                        else:
+                            status_banner = "🔄 Reset voting buffer — ready for next object!"
+                        print(f"  [RESET] {status_banner}")
+                        _refresh_rerun_cards(t_now)
                     elif ch in ("\r", "\n", "y", "Y"):
                         if last_captured is not None and latest_pred is not None and not last_feedback_applied:
                             lbl = latest_pred.predicted_class
-                            if adapter.update(last_captured.tensors, lbl, trust_tier="GOLD", was_correction=False):
-                                live_sample_seq += 1
-                                _save_captured_episode(
-                                    live_recorder,
-                                    last_captured,
-                                    object_label=lbl,
-                                    sample_id=f"live_{session_tag}_{live_sample_seq:03d}",
-                                    trust_tier="GOLD",
-                                    was_correction=False,
-                                    qa_code=adapter.qa_status_map.get(lbl, "PASS"),
+                            disp = adapter.display_names.get(lbl, lbl)
+                            if is_eval_mode and eval_tracker is not None:
+                                eval_tracker.record(
+                                    true_label=lbl,
+                                    predicted_label=lbl,
+                                    confidence=latest_pred.confidence,
+                                    recognition_time_s=last_trial_elapsed_s,
+                                    n_touches=last_trial_touches,
+                                    used_retry=last_trial_retry,
+                                    is_uncertain=latest_uncertain,
+                                    is_ood=latest_pred.is_ood,
+                                    exploration_id=last_exploration_id,
                                 )
-                                live_saved = live_recorder.episode_count
-                                adapter.save_state(state_p)
-                                state_dirty = False
                                 last_feedback_applied = True
-                                disp = adapter.display_names.get(lbl, lbl)
-                                status_banner = f"✅ Confirmed GOLD: **{disp}** (online updates: `{adapter.online_updates}`)"
-                                print(f"  [GOLD CONFIRM] {disp} -> saved & persisted ({state_p})")
+                                es = eval_tracker.summary()
+                                status_banner = (
+                                    f"🧪 Eval scored CORRECT (**{disp}**) · "
+                                    f"Acc `{es['accuracy'] * 100:.1f}%` ({es['correct']}/{es['n_trials']})"
+                                )
+                                print(f"  [EVAL CORRECT] {disp} | Running Acc={es['accuracy'] * 100:.1f}% ({es['correct']}/{es['n_trials']})")
                                 announcer.chime("confirm")
                                 _refresh_rerun_cards(t_now)
+                            else:
+                                caps_to_apply = last_exploration_caps or [(last_captured, "center", "squeeze")]
+                                n_upd = adapter.update_exploration(
+                                    [c.tensors for c, _, _ in caps_to_apply],
+                                    lbl,
+                                    trust_tier="GOLD",
+                                    was_correction=False,
+                                )
+                                if n_upd > 0:
+                                    live_sample_seq += 1
+                                    sid_live = f"live_{session_tag}_{live_sample_seq:03d}"
+                                    exp_tag = last_exploration_id or f"{sid_live}_exp01"
+                                    for s_i, (c_item, c_reg, c_act) in enumerate(caps_to_apply, start=1):
+                                        _save_captured_episode(
+                                            live_recorder,
+                                            c_item,
+                                            object_label=lbl,
+                                            sample_id=sid_live,
+                                            trust_tier="GOLD",
+                                            was_correction=False,
+                                            qa_code=adapter.qa_status_map.get(lbl, "PASS"),
+                                            extra_meta={
+                                                "exploration_id": exp_tag,
+                                                "step_index": s_i,
+                                                "region": c_reg,
+                                                "action_type": c_act,
+                                            },
+                                        )
+                                    live_saved = live_recorder.episode_count
+                                    adapter.save_state(state_p)
+                                    state_dirty = False
+                                    last_feedback_applied = True
+                                    status_banner = (
+                                        f"✅ Confirmed GOLD ({n_upd} touch(es)): **{disp}** "
+                                        f"(online updates: `{adapter.online_updates}`)"
+                                    )
+                                    print(f"  [GOLD CONFIRM x{n_upd}] {disp} -> saved & persisted ({state_p})")
+                                    announcer.chime("confirm")
+                                    _refresh_rerun_cards(t_now)
                     elif ch in "123456789":
                         idx = int(ch) - 1
                         cls_list = adapter.class_names
                         if idx < len(cls_list) and last_captured is not None:
                             target_cls = cls_list[idx]
-                            if adapter.update(last_captured.tensors, target_cls, trust_tier="GOLD", was_correction=True):
-                                live_sample_seq += 1
-                                _save_captured_episode(
-                                    live_recorder,
-                                    last_captured,
-                                    object_label=target_cls,
-                                    sample_id=f"corr_{session_tag}_{live_sample_seq:03d}",
+                            disp = adapter.display_names.get(target_cls, target_cls)
+                            if is_eval_mode and eval_tracker is not None and latest_pred is not None and not last_feedback_applied:
+                                eval_tracker.record(
+                                    true_label=target_cls,
+                                    predicted_label=latest_pred.predicted_class,
+                                    confidence=latest_pred.confidence,
+                                    recognition_time_s=last_trial_elapsed_s,
+                                    n_touches=last_trial_touches,
+                                    used_retry=last_trial_retry,
+                                    is_uncertain=latest_uncertain,
+                                    is_ood=latest_pred.is_ood,
+                                    exploration_id=last_exploration_id,
+                                )
+                                last_feedback_applied = True
+                                es = eval_tracker.summary()
+                                tag_ok = "CORRECT" if (target_cls == latest_pred.predicted_class and not latest_pred.is_ood) else "MISS"
+                                status_banner = (
+                                    f"🧪 Eval logged true=**{disp}** ({tag_ok}) · "
+                                    f"Acc `{es['accuracy'] * 100:.1f}%` ({es['correct']}/{es['n_trials']})"
+                                )
+                                print(
+                                    f"  [EVAL {tag_ok}] true={target_cls} pred={latest_pred.predicted_class} | "
+                                    f"Running Acc={es['accuracy'] * 100:.1f}% F1={es['macro_f1'] * 100:.1f}%"
+                                )
+                                announcer.chime("confirm" if tag_ok == "CORRECT" else "correct")
+                                _refresh_rerun_cards(t_now)
+                            elif not is_eval_mode:
+                                caps_to_apply = last_exploration_caps or [(last_captured, "center", "squeeze")]
+                                n_upd = adapter.update_exploration(
+                                    [c.tensors for c, _, _ in caps_to_apply],
+                                    target_cls,
                                     trust_tier="GOLD",
                                     was_correction=True,
-                                    qa_code=adapter.qa_status_map.get(target_cls, "PASS"),
                                 )
-                                live_saved = live_recorder.episode_count
-                                adapter.save_state(state_p)
-                                state_dirty = False
-                                last_feedback_applied = True
-                                disp = adapter.display_names.get(target_cls, target_cls)
-                                status_banner = f"🔁 Corrected (`2×` weight) -> **{disp}**! Model adapted in <5 ms."
-                                print(f"  [GOLD CORRECTION 2x] Corrected -> {disp} ({target_cls})")
-                                announcer.chime("correct")
-                                announcer.speak(f"Corrected to {disp}. Got it!")
-                                _refresh_rerun_cards(t_now)
+                                if n_upd > 0:
+                                    live_sample_seq += 1
+                                    sid_corr = f"corr_{session_tag}_{live_sample_seq:03d}"
+                                    exp_tag = last_exploration_id or f"{sid_corr}_exp01"
+                                    for s_i, (c_item, c_reg, c_act) in enumerate(caps_to_apply, start=1):
+                                        _save_captured_episode(
+                                            live_recorder,
+                                            c_item,
+                                            object_label=target_cls,
+                                            sample_id=sid_corr,
+                                            trust_tier="GOLD",
+                                            was_correction=True,
+                                            qa_code=adapter.qa_status_map.get(target_cls, "PASS"),
+                                            extra_meta={
+                                                "exploration_id": exp_tag,
+                                                "step_index": s_i,
+                                                "region": c_reg,
+                                                "action_type": c_act,
+                                            },
+                                        )
+                                    live_saved = live_recorder.episode_count
+                                    adapter.save_state(state_p)
+                                    state_dirty = False
+                                    last_feedback_applied = True
+                                    status_banner = (
+                                        f"🔁 Corrected entire exploration (`{n_upd}` touch(es), `2×` weight) -> "
+                                        f"**{disp}**! Model adapted in <5 ms."
+                                    )
+                                    print(f"  [GOLD CORRECTION 2x x{n_upd}] Corrected -> {disp} ({target_cls})")
+                                    announcer.chime("correct")
+                                    announcer.speak(f"Corrected to {disp}. Got it!")
+                                    _refresh_rerun_cards(t_now)
                     elif ch in ("n", "N"):
+                        if is_eval_mode:
+                            status_banner = "🧪 Frozen Evaluation Mode — switch to `--mode learn` to enroll new objects."
+                            print(f"  [EVAL] {status_banner}")
+                            _refresh_rerun_cards(t_now)
+                            continue
                         new_name = key_reader.read_line_blocking(
                             "\n[ENROLL] Enter new object name (3 touches to learn, blank to cancel): "
                         )
@@ -1714,6 +2246,10 @@ def run_paper_bag_challenge(
                             status_banner = "Enrollment cancelled."
                             _refresh_rerun_cards(t_now)
                     elif ch in ("u", "U"):
+                        if is_eval_mode:
+                            status_banner = "🧪 Frozen Evaluation Mode — undo disabled."
+                            _refresh_rerun_cards(t_now)
+                            continue
                         if adapter.undo():
                             adapter.save_state(state_p)
                             state_dirty = False
@@ -1771,6 +2307,13 @@ def run_paper_bag_challenge(
                 tick_fxy_sum = 0.0
                 tick_active_count = 0
 
+                is_slide_step = (
+                    explorer is not None
+                    and enroll_target_name is None
+                    and explorer.planned_step()[1] == "slide"
+                )
+                step_thr_n = min(threshold_n, 0.25) if is_slide_step else threshold_n
+
                 for name, slug in finger_specs:
                     w, raw_mod = finger_binding[name]
                     _, forces, dist = snaps[w.board_idx]
@@ -1779,15 +2322,15 @@ def run_paper_bag_challenge(
                     pts = dist.get(raw_mod, [])
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
-                    # Match strict collect-bag contact gating (relaxed=False) so strap pre-load
-                    # and bag-wall grazes never prepend zero-area frames into live episodes.
+                    # Match strict collect-bag contact gating (relaxed=False) for squeezes,
+                    # and allow gentler normal force during guided surface-slide steps.
                     is_active = is_fingertip_contact(
                         fz,
                         pts,
-                        threshold_n=threshold_n,
+                        threshold_n=step_thr_n,
                         threshold_lsb=threshold_lsb,
                         holding=was_active[name],
-                        relaxed=False,
+                        relaxed=is_slide_step,
                     )
                     if is_active:
                         currently_active.append(name)
@@ -1904,6 +2447,7 @@ def run_paper_bag_challenge(
                         min_duration_s=0.28,
                         min_peak_fz_n=max(0.60, threshold_n),
                         min_active_taxels=2,
+                        action_type=("slide" if is_slide_step else "squeeze"),
                     )
                     if not guard.accepted:
                         status_banner = f"⛔ Bag-Entry Guard ignored brush: {guard.reason}"
@@ -1963,28 +2507,81 @@ def run_paper_bag_challenge(
                         _refresh_rerun_cards(t_now)
                         continue
 
-                    # Mode B: Blindfolded Tactile Classification & Big Reveal (with optional multi-touch voting)
+                    # Mode B: Blindfolded Tactile Classification (Active Exploration or Multi-Touch / Single-Touch)
                     raw_pred = adapter.predict(ep)
                     latest_faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
-                    voted_pred, v_done, v_req = voter.push(
-                        raw_pred,
-                        display_names=adapter.display_names,
-                        qa_status_map=adapter.qa_status_map,
-                    )
-                    if voted_pred is None:
-                        status_banner = (
-                            f"🗳️ Multi-touch vote `{v_done}/{v_req}` captured "
-                            f"(latest: **{raw_pred.display_name}** `{raw_pred.confidence * 100:.0f}%`) — squeeze again!"
-                        )
-                        print(
-                            f"\n  [VOTE {v_done}/{v_req}] {raw_pred.display_name} ({raw_pred.confidence * 100:.1f}%) "
-                            f"| peakFz={ep.peak_fz_n:.2f}N | squeeze {v_req - v_done} more time(s)"
-                        )
-                        announcer.chime("accept")
-                        _refresh_rerun_cards(t_now)
-                        continue
 
-                    pred = voted_pred
+                    if explorer is not None:
+                        p_reg, p_act, _ = explorer.planned_step()
+                        exp_status = explorer.add_observation(
+                            ep,
+                            raw_pred,
+                            timestamp_s=t_now,
+                            region=p_reg,
+                            action_type=p_act,
+                            display_names=adapter.display_names,
+                            qa_status_map=adapter.qa_status_map,
+                        )
+                        active_explore_caps.append((cap, p_reg, p_act))
+                        latest_explore_status = exp_status
+                        if not exp_status.is_complete:
+                            latest_pred = exp_status.fused_prediction
+                            status_banner = exp_status.next_prompt
+                            print(
+                                f"\n  [EXPLORE {exp_status.exploration_id} · {exp_status.n_touches}/{exp_status.min_touches}] "
+                                f"step=({p_reg}/{p_act}) -> interim {exp_status.fused_prediction.display_name} "
+                                f"({exp_status.fused_prediction.confidence * 100:.1f}%, gap={exp_status.gap_pp:.1f}pp)"
+                            )
+                            print(f"           >> {exp_status.next_prompt}")
+                            announcer.chime("warn" if exp_status.needs_more_exploration else "accept")
+                            if exp_status.needs_more_exploration:
+                                announcer.speak(
+                                    "Confidence low. Please slide across the surface."
+                                    if exp_status.next_action == "slide"
+                                    else "Confidence low. Touch one more fresh edge."
+                                )
+                            if rr is not None:
+                                rr.set_time("session_s", duration=t_now)
+                                _log_probability_bars(rr, exp_status.fused_prediction, adapter.class_names)
+                            _refresh_rerun_cards(t_now)
+                            continue
+
+                        pred = exp_status.fused_prediction
+                        v_req = exp_status.n_touches
+                        last_exploration_caps = list(active_explore_caps)
+                        last_exploration_id = exp_status.exploration_id
+                        last_trial_elapsed_s = exp_status.elapsed_s
+                        last_trial_touches = exp_status.n_touches
+                        last_trial_retry = exp_status.used_retry
+                        active_explore_caps = []
+                        explorer.start_new()
+                    else:
+                        voted_pred, v_done, v_req = voter.push(
+                            raw_pred,
+                            display_names=adapter.display_names,
+                            qa_status_map=adapter.qa_status_map,
+                        )
+                        active_explore_caps.append((cap, f"touch_{v_done}", "squeeze"))
+                        if voted_pred is None:
+                            status_banner = (
+                                f"🗳️ Multi-touch vote `{v_done}/{v_req}` captured "
+                                f"(latest: **{raw_pred.display_name}** `{raw_pred.confidence * 100:.0f}%`) — squeeze again!"
+                            )
+                            print(
+                                f"\n  [VOTE {v_done}/{v_req}] {raw_pred.display_name} ({raw_pred.confidence * 100:.1f}%) "
+                                f"| peakFz={ep.peak_fz_n:.2f}N | squeeze {v_req - v_done} more time(s)"
+                            )
+                            announcer.chime("accept")
+                            _refresh_rerun_cards(t_now)
+                            continue
+                        pred = voted_pred
+                        last_exploration_caps = list(active_explore_caps)
+                        last_exploration_id = f"vote_{session_tag}_{live_sample_seq + 1:03d}"
+                        last_trial_elapsed_s = ep.duration_s
+                        last_trial_touches = v_req
+                        last_trial_retry = False
+                        active_explore_caps = []
+
                     is_uncertain, runner_up, gap_pp = assess_prediction_confidence(
                         pred,
                         min_confidence=min_confidence,
@@ -2011,9 +2608,15 @@ def run_paper_bag_challenge(
                         vote_count=v_req,
                     )
 
-                    # Cross-modal SILVER auto-verification when camera is live & NOT blind
+                    # Cross-modal SILVER auto-verification ONLY in Learning Mode when camera is live & NOT blind
                     silver_applied = False
-                    if cam_worker is not None and not is_blind_now and not blind and latest_det is not None:
+                    if (
+                        not is_eval_mode
+                        and cam_worker is not None
+                        and not is_blind_now
+                        and not blind
+                        and latest_det is not None
+                    ):
                         vis_cls = match_vision_to_class(latest_det, adapter.class_names, adapter.display_names)
                         if (
                             vis_cls is not None
@@ -2096,7 +2699,20 @@ def run_paper_bag_challenge(
     except KeyboardInterrupt:
         print("\n[challenge] Interrupted by user.")
     finally:
-        if state_dirty or adapter.online_updates > 0:
+        if eval_tracker is not None and eval_tracker.records:
+            es = eval_tracker.summary()
+            print("\n=== Frozen Evaluation Summary ===")
+            print(
+                f"Trials: {es['n_trials']} | Accuracy: {es['accuracy'] * 100:.1f}% ({es['correct']}/{es['n_trials']}) | "
+                f"Macro-F1: {es['macro_f1'] * 100:.1f}% | Mean Time: {es['mean_recognition_time_s']:.2f}s | "
+                f"Mean Touches: {es['mean_touches']:.2f} | Retry Rate: {es['retry_rate'] * 100:.1f}%"
+            )
+            for cls_k, row_c in dict(es["per_class"]).items():
+                print(
+                    f"  {cls_k:18s}: {row_c['correct']:2d}/{row_c['total']:2d} "
+                    f"(recall={row_c['recall'] * 100:5.1f}%, F1={row_c['f1'] * 100:5.1f}%)"
+                )
+        if not is_eval_mode and (state_dirty or adapter.online_updates > 0):
             try:
                 adapter.save_state(state_p)
                 print(f"[challenge] Saved online state -> {state_p}")

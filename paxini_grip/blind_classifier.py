@@ -69,6 +69,10 @@ DEFAULT_DISPLAY_NAMES: Dict[str, str] = {
     "fake_foam": "Fake Foam Decoy",
     "pretzel": "Pretzel",
     "water_bottle": "Water Bottle",
+    "baguette": "Artisan Baguette",
+    "toast": "Sliced Toast",
+    "croissant": "Flaky Croissant",
+    "human_hand": "Human Hand (Non-Bread)",
 }
 
 DEFAULT_QA_STATUS_MAP: Dict[str, str] = {
@@ -79,6 +83,10 @@ DEFAULT_QA_STATUS_MAP: Dict[str, str] = {
     "fake_foam": "DECOY",
     "pretzel": "PASS",
     "water_bottle": "NON-BREAD",
+    "baguette": "PASS",
+    "toast": "PASS",
+    "croissant": "PASS",
+    "human_hand": "NON-BREAD",
 }
 
 DEFAULT_SPOKEN_TEMPLATES: Dict[str, str] = {
@@ -110,7 +118,72 @@ DEFAULT_SPOKEN_TEMPLATES: Dict[str, str] = {
         "Non-bread object detected! {display_name}! {confidence_pct:.0f} percent sure — "
         "rigid smooth shell, {compliance:.0f} compliance, zero bread texture."
     ),
+    "baguette": (
+        "{display_name}! {confidence_pct:.0f} percent sure — "
+        "crisp scored crust, {compliance:.0f} compliance and {crackle_drops:.0f} crust drops."
+    ),
+    "toast": (
+        "{display_name}! {confidence_pct:.0f} percent sure — "
+        "rectangular crust edges with soft {compliance:.0f} center compliance."
+    ),
+    "croissant": (
+        "{display_name}! {confidence_pct:.0f} percent sure — "
+        "curved flaky layers, {crackle_drops:.0f} crackle drops and {compliance:.0f} compliance."
+    ),
+    "human_hand": (
+        "Non-bread detected! {display_name}! {confidence_pct:.0f} percent sure — "
+        "bare skin contact rejected."
+    ),
 }
+
+# Gen-4 Active Tactile Exploration region + action plans (object-level multi-point + slide)
+GEN4_OBJECT_EXPLORATION_PLANS: Dict[str, Tuple[Tuple[str, str, str], ...]] = {
+    "baguette": (
+        ("crust_center", "squeeze", "Squeeze center crust firmly (1.5–4 N) to feel shell resistance"),
+        ("scoring_surface", "slide", "Slide gently along the scored top crust to feel rough texture"),
+        ("crust_edge", "squeeze", "Pinch the tapered end/edge to capture elongated geometry"),
+        ("side_crust", "squeeze", "Squeeze a fresh side region to confirm crust/crumb contrast"),
+    ),
+    "toast": (
+        ("soft_center", "squeeze", "Squeeze the soft center crumb (1.2–3 N) to feel airy elasticity"),
+        ("crust_edge", "squeeze", "Pinch a rectangular crust edge to feel the firmer border"),
+        ("crumb_surface", "slide", "Slide across the cut face to sense porous crumb texture"),
+        ("corner_edge", "squeeze", "Pinch a corner to confirm rectangular structure"),
+    ),
+    "croissant": (
+        ("flaky_top", "squeeze", "Squeeze the curved flaky top gently (1.5–3.5 N) on a fresh spot"),
+        ("flaky_surface", "slide", "Slide lightly across the pastry shell to sense crisp flaky layers"),
+        ("curved_end", "squeeze", "Pinch a curved tapered tip to capture arched geometry"),
+        ("center_body", "squeeze", "Squeeze a fresh center spot to verify airy collapse & crackle"),
+    ),
+    "flaky_croissant": (
+        ("flaky_top", "squeeze", "Squeeze the curved flaky top gently (1.5–3.5 N) on a fresh spot"),
+        ("flaky_surface", "slide", "Slide lightly across the pastry shell to sense crisp flaky layers"),
+        ("curved_end", "squeeze", "Pinch a curved tapered tip to capture arched geometry"),
+        ("center_body", "squeeze", "Squeeze a fresh center spot to verify airy collapse & crackle"),
+    ),
+    "pretzel": (
+        ("knot_center", "squeeze", "Squeeze the firm central knot (1.5–4 N)"),
+        ("lye_surface", "slide", "Slide across the smooth/salted lye crust to sense tangential friction"),
+        ("twisted_arm", "squeeze", "Pinch a twisted arm/loop edge to capture hollow opening geometry"),
+        ("opposite_arm", "squeeze", "Squeeze the opposite loop to verify firm chewy rebound"),
+    ),
+    "default": (
+        ("center_surface", "squeeze", "Squeeze the main body gently (1.5–3.5 N) on a fresh spot"),
+        ("outer_edge", "squeeze", "Pinch an outer edge or boundary to sense shape & crust contrast"),
+        ("texture_surface", "slide", "Slide gently across the surface (0.5–1.5 N) to feel friction & texture"),
+        ("second_region", "squeeze", "Squeeze a different uncrushed region to confirm material consistency"),
+    ),
+}
+
+
+def get_exploration_plan(label: Optional[str] = None) -> Tuple[Tuple[str, str, str], ...]:
+    """Return the ``(region, action_type, instruction)`` exploration checklist for an object class."""
+    if label:
+        slug = _sanitize_slug(label)
+        if slug in GEN4_OBJECT_EXPLORATION_PLANS:
+            return GEN4_OBJECT_EXPLORATION_PLANS[slug]
+    return GEN4_OBJECT_EXPLORATION_PLANS["default"]
 
 PHYS_FEATURE_NAMES: Tuple[str, ...] = (
     "early_compliance_mm2_per_n",       # 0
@@ -421,8 +494,12 @@ def _empty_episode_tensors(finger_names: Tuple[str, ...]) -> EpisodeTensors:
         "taxel_cv": 0.0,
         "peak_kpa_per_n": 0.0,
         "peak_fz_n": 0.0,
+        "peak_fxy_n": 0.0,
         "duration_s": 0.0,
         "active_fingers": 0.0,
+        "finger_onset_lag_s": 0.0,
+        "finger_area_cv": 0.0,
+        "finger_shear_cv": 0.0,
     }
     return EpisodeTensors(
         x_phys=x_phys,
@@ -797,6 +874,34 @@ def extract_episode_tensors(
     ).astype(np.float32)
     x_seq = np.nan_to_num(x_seq, nan=0.0, posinf=0.0, neginf=0.0)
 
+    # Multi-finger spatial & timing kinematics (Gen-4 4-finger vs 2-finger analysis;
+    # kept in `summary` so 28-dim x_phys retains exact bit-parity with TacNet91Hz checkpoints)
+    peak_fxy_max_finger = float(np.max(shear_seg_f)) if shear_seg_f.size else 0.0
+    finger_onset_lag_s = 0.0
+    finger_area_cv = 0.0
+    finger_shear_cv = 0.0
+    if n_active_fingers >= 2 and t_seg.size >= 2:
+        onset_times: List[float] = []
+        f_areas_pk: List[float] = []
+        f_shears_pk: List[float] = []
+        for fi in range(n_active_fingers):
+            f_col = fz_seg_f[:, fi]
+            f_pk = float(np.max(f_col))
+            if f_pk > 1e-6:
+                hit = np.flatnonzero(f_col >= 0.20 * f_pk)
+                if hit.size > 0:
+                    onset_times.append(float(t_seg[int(hit[0])]))
+            f_areas_pk.append(float(np.max(area_seg_f[:, fi])))
+            f_shears_pk.append(float(np.max(shear_seg_f[:, fi])))
+        if len(onset_times) >= 2:
+            finger_onset_lag_s = float(np.clip(max(onset_times) - min(onset_times), 0.0, 5.0))
+        a_mean = float(np.mean(f_areas_pk))
+        if a_mean > 1e-6:
+            finger_area_cv = float(np.clip(np.std(f_areas_pk) / a_mean, 0.0, 5.0))
+        s_mean = float(np.mean(f_shears_pk))
+        if s_mean > 1e-6:
+            finger_shear_cv = float(np.clip(np.std(f_shears_pk) / s_mean, 0.0, 5.0))
+
     summary = {
         "compliance_mm2_per_n": round(peak_comp if peak_comp > 0.0 else early_comp, 2),
         "crackle_drops": round(crackle_drops_mean, 2),
@@ -808,8 +913,12 @@ def extract_episode_tensors(
         "taxel_cv": round(taxel_cv_mean, 3),
         "peak_kpa_per_n": round(peak_kpa_per_n, 2),
         "peak_fz_n": round(peak_fz_max_finger, 3),
+        "peak_fxy_n": round(peak_fxy_max_finger, 3),
         "duration_s": round(duration_s, 3),
         "active_fingers": float(n_active_fingers),
+        "finger_onset_lag_s": round(finger_onset_lag_s, 4),
+        "finger_area_cv": round(finger_area_cv, 3),
+        "finger_shear_cv": round(finger_shear_cv, 3),
     }
 
     return EpisodeTensors(
@@ -874,15 +983,22 @@ def evaluate_bag_entry_guard(
     min_duration_s: float = 0.45,
     min_peak_fz_n: float = 1.0,
     min_active_taxels: int = 4,
+    action_type: str = "squeeze",
+    peak_fxy_n: Optional[float] = None,
+    min_slide_fz_n: float = 0.45,
+    min_slide_fxy_n: float = 0.30,
 ) -> BagGuardResult:
     """Reject accidental paper-bag wall brushes before classification or recording.
 
-    Accepts either an ``EpisodeTensors`` instance or explicit ``(duration_s, peak_fz_n, active_taxels)``.
+    Supports both deliberate squeezes (``action_type="squeeze"``, default) and Gen-4
+    surface-sliding explorations (``action_type="slide"``, which allows lighter normal
+    force paired with genuine tangential shear ``peak_fxy_n >= min_slide_fxy_n``).
     """
     if isinstance(episode, EpisodeTensors):
         dur = float(episode.duration_s if duration_s is None else duration_s)
         fz = float(episode.peak_fz_n if peak_fz_n is None else peak_fz_n)
         tax = int(episode.active_taxels_peak if active_taxels is None else active_taxels)
+        fxy = float(episode.summary.get("peak_fxy_n", 0.0) if peak_fxy_n is None else peak_fxy_n)
     else:
         dur = float(
             duration_s
@@ -891,19 +1007,35 @@ def evaluate_bag_entry_guard(
         )
         fz = float(peak_fz_n if peak_fz_n is not None else 0.0)
         tax = int(active_taxels if active_taxels is not None else 0)
+        fxy = float(peak_fxy_n if peak_fxy_n is not None else 0.0)
 
     if not math.isfinite(dur):
         dur = 0.0
     if not math.isfinite(fz):
         fz = 0.0
+    if not math.isfinite(fxy):
+        fxy = 0.0
 
+    act = str(action_type or "squeeze").strip().lower()
     reasons: List[str] = []
     if dur < min_duration_s:
         reasons.append(f"contact too brief ({dur:.2f}s < {min_duration_s:.2f}s — likely bag-wall brush)")
-    if fz < min_peak_fz_n:
-        reasons.append(f"peak force too light ({fz:.2f}N < {min_peak_fz_n:.2f}N — likely bag-wall brush)")
-    if tax < min_active_taxels:
-        reasons.append(f"contact patch too narrow ({tax} < {min_active_taxels} active taxels)")
+
+    if act == "slide":
+        slide_tax_min = min(2, int(min_active_taxels))
+        if fz < min_slide_fz_n:
+            reasons.append(f"slide normal force too light ({fz:.2f}N < {min_slide_fz_n:.2f}N)")
+        if fxy < min_slide_fxy_n and fz < min_peak_fz_n:
+            reasons.append(
+                f"slide tangential shear too low ({fxy:.2f}N < {min_slide_fxy_n:.2f}N — slide gently across surface)"
+            )
+        if tax < slide_tax_min:
+            reasons.append(f"contact patch too narrow ({tax} < {slide_tax_min} active taxels)")
+    else:
+        if fz < min_peak_fz_n:
+            reasons.append(f"peak force too light ({fz:.2f}N < {min_peak_fz_n:.2f}N — likely bag-wall brush)")
+        if tax < min_active_taxels:
+            reasons.append(f"contact patch too narrow ({tax} < {min_active_taxels} active taxels)")
 
     if reasons:
         return BagGuardResult(
@@ -915,7 +1047,7 @@ def evaluate_bag_entry_guard(
         )
     return BagGuardResult(
         accepted=True,
-        reason="valid deliberate grasp",
+        reason="valid surface slide" if act == "slide" else "valid deliberate grasp",
         duration_s=dur,
         peak_fz_n=fz,
         active_taxels=tax,
@@ -1720,6 +1852,58 @@ class OnlineRecursiveAdapter:
         self._refit_online_head()
         return True
 
+    def update_exploration(
+        self,
+        episodes: Sequence[EpisodeTensors],
+        true_label: str,
+        *,
+        trust_tier: str = "GOLD",
+        was_correction: bool = False,
+    ) -> int:
+        """Apply one atomic, undoable Tier-1 update across ALL touches in an exploration sequence."""
+        tier = str(trust_tier or "").strip().upper()
+        if not episodes or tier == "UNVERIFIED" or tier not in ("GOLD", "SILVER"):
+            return 0
+
+        label = _sanitize_slug(true_label)
+        weight = 2.0 if (tier == "GOLD" and was_correction) else (1.0 if tier == "GOLD" else 0.7)
+
+        new_samples: List[_OnlineSample] = []
+        for ep in episodes:
+            _, _, z, _, _ = self.backbone.forward(ep.x_phys, ep.x_seq)
+            phi = self._joint_feature(z, ep.x_phys)
+            new_samples.append(
+                _OnlineSample(
+                    phi=phi,
+                    z=z.copy(),
+                    label=label,
+                    weight=weight,
+                    trust_tier=tier,
+                    was_correction=bool(was_correction),
+                )
+            )
+
+        self._push_undo_snapshot()
+
+        if label not in self.base_classes and label not in self.enrolled_classes:
+            self.enrolled_classes.append(label)
+            self.display_names.setdefault(label, _default_display_name(label))
+            self.qa_status_map.setdefault(label, DEFAULT_QA_STATUS_MAP.get(label, "PASS"))
+            self.spoken_templates.setdefault(label, _default_spoken_template(label))
+
+        self._samples.extend(new_samples)
+        n_added = len(new_samples)
+        self.online_updates += n_added
+        if tier == "GOLD":
+            self.gold_updates += n_added
+        else:
+            self.silver_updates += n_added
+        if was_correction:
+            self.corrections += n_added
+
+        self._refit_online_head()
+        return n_added
+
     def enroll_new_class(
         self,
         label: str,
@@ -1902,6 +2086,323 @@ class OnlineRecursiveAdapter:
             "enrolled_classes": list(self.enrolled_classes),
             "accuracy_history": copy.deepcopy(self.backbone.accuracy_history),
             "total_learned_episodes": int(self.backbone.total_episodes + self.online_updates),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 5b. Gen-4 Active Tactile Exploration Aggregator & Frozen Evaluation Tracker
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ExplorationObservation:
+    """One touchpoint (squeeze or surface slide) within an object-level exploration."""
+
+    step_index: int
+    region: str
+    action_type: str
+    timestamp_s: float
+    tensors: EpisodeTensors
+    prediction: BlindPrediction
+
+
+@dataclass
+class ExplorationStatus:
+    """Real-time state returned after each touch in an active exploration sequence."""
+
+    exploration_id: str
+    n_touches: int
+    min_touches: int
+    max_touches: int
+    is_complete: bool
+    needs_more_exploration: bool
+    next_region: str
+    next_action: str
+    next_prompt: str
+    fused_prediction: BlindPrediction
+    runner_up: str
+    gap_pp: float
+    elapsed_s: float
+    used_retry: bool
+
+
+class ActiveExplorationSession:
+    """Object-level multi-point + surface-slide active tactile exploration engine (Gen 4).
+
+    Combines multiple tactile observations (squeezes + surface slides across distinct regions)
+    using entropy/OOD-aware probability fusion, and actively requests additional targeted
+    touches when confidence or top-2 margin is still low.
+    """
+
+    def __init__(
+        self,
+        *,
+        min_touches: int = 3,
+        max_touches: int = 5,
+        min_confidence: float = 0.55,
+        min_margin_pp: float = 12.0,
+        plan: Optional[Sequence[Tuple[str, str, str]]] = None,
+    ):
+        self.min_touches = max(1, int(min_touches))
+        self.max_touches = max(self.min_touches, int(max_touches))
+        self.min_confidence = float(min_confidence)
+        self.min_margin_pp = float(min_margin_pp)
+        self.plan: Tuple[Tuple[str, str, str], ...] = tuple(plan) if plan else get_exploration_plan()
+        self._seq_counter = 0
+        self.exploration_id: str = ""
+        self.observations: List[ExplorationObservation] = []
+        self._start_t: Optional[float] = None
+        self.start_new()
+
+    def start_new(self, exploration_id: Optional[str] = None) -> str:
+        """Reset buffers and begin a fresh object-level exploration sequence."""
+        self._seq_counter += 1
+        self.exploration_id = exploration_id or f"exp_{self._seq_counter:03d}"
+        self.observations = []
+        self._start_t = None
+        return self.exploration_id
+
+    def planned_step(self, index: Optional[int] = None) -> Tuple[str, str, str]:
+        """Return ``(region, action_type, instruction)`` for the current or given step index."""
+        idx = len(self.observations) if index is None else int(index)
+        if idx < len(self.plan):
+            return self.plan[idx]
+        has_slide = any(o.action_type == "slide" for o in self.observations)
+        if not has_slide:
+            return ("surface_slide", "slide", "Slide gently across the outer crust/surface to resolve texture")
+        return (f"extra_region_{idx + 1}", "squeeze", "Squeeze a fresh uncrushed edge/region to confirm")
+
+    def _fuse(
+        self,
+        display_names: Dict[str, str],
+        qa_status_map: Dict[str, str],
+    ) -> Tuple[BlindPrediction, str, float]:
+        obs = self.observations
+        cls_keys = list(obs[-1].prediction.probabilities.keys())
+        k_cls = max(1, len(cls_keys))
+        max_ent = math.log(max(2, k_cls))
+
+        # Weight each touch by normalized certainty (1 - H/H_max) * in-distribution factor
+        weights: List[float] = []
+        for o in obs:
+            p_arr = np.clip(np.array([float(o.prediction.probabilities.get(c, 0.0)) for c in cls_keys]), 1e-9, 1.0)
+            p_arr = p_arr / p_arr.sum()
+            ent = float(-np.sum(p_arr * np.log(p_arr)))
+            certainty = max(0.15, 1.0 - ent / max_ent)
+            ood_factor = 0.45 if o.prediction.is_ood else 1.0
+            # Slightly boost slide observations when they bring strong shear texture contrast
+            slide_factor = 1.15 if o.action_type == "slide" else 1.0
+            weights.append(certainty * ood_factor * slide_factor)
+
+        w_arr = np.asarray(weights, dtype=np.float64)
+        w_arr = w_arr / max(float(w_arr.sum()), 1e-9)
+
+        fused_probs: Dict[str, float] = {}
+        for c in cls_keys:
+            fused_probs[c] = float(
+                sum(w_arr[i] * float(obs[i].prediction.probabilities.get(c, 0.0)) for i in range(len(obs)))
+            )
+        p_sum = sum(fused_probs.values())
+        if p_sum > 1e-9:
+            fused_probs = {c: v / p_sum for c, v in fused_probs.items()}
+
+        ranked = sorted(fused_probs.items(), key=lambda kv: kv[1], reverse=True)
+        best_cls, best_conf = ranked[0][0], float(ranked[0][1])
+        runner_up = ranked[1][0] if len(ranked) >= 2 else ""
+        gap_pp = max(0.0, (best_conf - (float(ranked[1][1]) if len(ranked) >= 2 else 0.0)) * 100.0)
+
+        mean_ood = float(np.average([float(o.prediction.ood_distance) for o in obs], weights=w_arr))
+        ood_thr = float(obs[-1].prediction.ood_threshold)
+        ood_votes = sum(1 for o in obs if o.prediction.is_ood)
+        is_ood = (ood_votes > len(obs) / 2.0) or (mean_ood > ood_thr)
+        qa = "UNKNOWN" if is_ood else qa_status_map.get(best_cls, DEFAULT_QA_STATUS_MAP.get(best_cls, "PASS"))
+        disp = display_names.get(best_cls, _default_display_name(best_cls))
+
+        merged_summary: Dict[str, float] = {}
+        for k in obs[-1].prediction.summary:
+            merged_summary[k] = float(
+                np.average([float(o.prediction.summary.get(k, 0.0)) for o in obs], weights=w_arr)
+            )
+        # Preserve multi-region compliance spread across the explored object
+        comps = [float(o.prediction.summary.get("compliance_mm2_per_n", 0.0)) for o in obs]
+        merged_summary["exploration_touches"] = float(len(obs))
+        merged_summary["exploration_comp_std"] = round(float(np.std(comps)) if len(comps) >= 2 else 0.0, 2)
+
+        emb = np.average(np.stack([o.prediction.embedding for o in obs], axis=0), axis=0, weights=w_arr).astype(np.float32)
+        spoken = (
+            f"Unknown mystery material after {len(obs)} touches! Closest match is {disp} at {best_conf * 100:.0f} percent."
+            if is_ood
+            else f"{disp}! {best_conf * 100:.0f} percent sure after {len(obs)} exploration touches."
+        )
+        fused = BlindPrediction(
+            predicted_class=best_cls,
+            display_name=disp,
+            confidence=best_conf,
+            probabilities=fused_probs,
+            qa_status=qa,
+            ood_distance=mean_ood,
+            ood_threshold=ood_thr,
+            is_ood=is_ood,
+            embedding=emb,
+            summary=merged_summary,
+            spoken_text=spoken,
+            source=f"{obs[-1].prediction.source}+explore{len(obs)}",
+        )
+        return fused, runner_up, gap_pp
+
+    def add_observation(
+        self,
+        tensors: EpisodeTensors,
+        prediction: BlindPrediction,
+        *,
+        timestamp_s: float = 0.0,
+        region: Optional[str] = None,
+        action_type: Optional[str] = None,
+        display_names: Optional[Dict[str, str]] = None,
+        qa_status_map: Optional[Dict[str, str]] = None,
+    ) -> ExplorationStatus:
+        """Record one touchpoint, fuse evidence, and decide whether to explore more or finalize."""
+        if self._start_t is None:
+            self._start_t = float(timestamp_s)
+
+        planned_reg, planned_act, _ = self.planned_step()
+        reg = region or planned_reg
+        act = action_type or planned_act
+        step_idx = len(self.observations) + 1
+        self.observations.append(
+            ExplorationObservation(
+                step_index=step_idx,
+                region=reg,
+                action_type=act,
+                timestamp_s=float(timestamp_s),
+                tensors=tensors,
+                prediction=prediction,
+            )
+        )
+
+        d_names = display_names or DEFAULT_DISPLAY_NAMES
+        q_map = qa_status_map or DEFAULT_QA_STATUS_MAP
+        fused, runner_up, gap_pp = self._fuse(d_names, q_map)
+
+        n_done = len(self.observations)
+        low_conf = (not fused.is_ood) and (fused.confidence < self.min_confidence or gap_pp < self.min_margin_pp)
+        if n_done < self.min_touches:
+            is_complete = False
+            needs_more = False
+            n_reg, n_act, n_instr = self.planned_step(n_done)
+            prompt = f"Touch {n_done}/{self.min_touches} done — next [{n_reg} · {n_act.upper()}]: {n_instr}"
+        elif low_conf and n_done < self.max_touches:
+            is_complete = False
+            needs_more = True
+            has_slide = any(o.action_type == "slide" for o in self.observations)
+            n_reg = "surface_slide" if not has_slide else f"fresh_edge_{n_done + 1}"
+            n_act = "slide" if not has_slide else "squeeze"
+            ru_disp = d_names.get(runner_up, runner_up) if runner_up else "another class"
+            if not has_slide:
+                prompt = (
+                    f"Low confidence ({fused.confidence * 100:.0f}%, {fused.display_name} vs {ru_disp}) — "
+                    "please SLIDE across the outer surface for texture!"
+                )
+            else:
+                prompt = (
+                    f"Still close ({fused.confidence * 100:.0f}%, margin {gap_pp:.0f} pp vs {ru_disp}) — "
+                    "touch one more fresh edge/region!"
+                )
+        else:
+            is_complete = True
+            needs_more = False
+            n_reg, n_act = "complete", "done"
+            prompt = f"Exploration complete ({n_done} touches): {fused.display_name} ({fused.confidence * 100:.1f}%)"
+
+        elapsed_s = max(0.0, float(timestamp_s) - float(self._start_t))
+        return ExplorationStatus(
+            exploration_id=self.exploration_id,
+            n_touches=n_done,
+            min_touches=self.min_touches,
+            max_touches=self.max_touches,
+            is_complete=is_complete,
+            needs_more_exploration=needs_more,
+            next_region=n_reg,
+            next_action=n_act,
+            next_prompt=prompt,
+            fused_prediction=fused,
+            runner_up=runner_up,
+            gap_pp=gap_pp,
+            elapsed_s=elapsed_s,
+            used_retry=(n_done > self.min_touches),
+        )
+
+
+class EvaluationSessionTracker:
+    """Frozen-model evaluation scoreboard (Accuracy, Macro-F1, time, retry rate)."""
+
+    def __init__(self) -> None:
+        self.records: List[Dict[str, object]] = []
+
+    def record(
+        self,
+        *,
+        true_label: str,
+        predicted_label: str,
+        confidence: float,
+        recognition_time_s: float,
+        n_touches: int,
+        used_retry: bool,
+        is_uncertain: bool = False,
+        is_ood: bool = False,
+        exploration_id: str = "",
+    ) -> Dict[str, object]:
+        t_slug = _sanitize_slug(true_label)
+        p_slug = _sanitize_slug(predicted_label)
+        row: Dict[str, object] = {
+            "exploration_id": exploration_id,
+            "true_label": t_slug,
+            "predicted_label": p_slug,
+            "correct": bool(t_slug == p_slug and not is_ood),
+            "confidence": round(float(confidence), 4),
+            "recognition_time_s": round(float(recognition_time_s), 3),
+            "n_touches": int(n_touches),
+            "used_retry": bool(used_retry or is_uncertain),
+            "is_uncertain": bool(is_uncertain),
+            "is_ood": bool(is_ood),
+        }
+        self.records.append(row)
+        return row
+
+    def summary(self) -> Dict[str, object]:
+        n = len(self.records)
+        if n == 0:
+            return {
+                "n_trials": 0,
+                "accuracy": 0.0,
+                "macro_f1": 0.0,
+                "mean_recognition_time_s": 0.0,
+                "mean_touches": 0.0,
+                "retry_rate": 0.0,
+                "per_class": {},
+            }
+        n_ok = sum(1 for r in self.records if r["correct"])
+        classes = sorted({str(r["true_label"]) for r in self.records})
+        f1s: List[float] = []
+        per_class: Dict[str, Dict[str, object]] = {}
+        for cls in classes:
+            tp = sum(1 for r in self.records if r["true_label"] == cls and r["predicted_label"] == cls and not r["is_ood"])
+            fp = sum(1 for r in self.records if r["true_label"] != cls and r["predicted_label"] == cls and not r["is_ood"])
+            fn = sum(1 for r in self.records if r["true_label"] == cls and (r["predicted_label"] != cls or r["is_ood"]))
+            prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            f1s.append(f1)
+            per_class[cls] = {"correct": tp, "total": tp + fn, "recall": round(rec, 4), "f1": round(f1, 4)}
+        return {
+            "n_trials": n,
+            "correct": n_ok,
+            "accuracy": round(n_ok / n, 4),
+            "macro_f1": round(float(np.mean(f1s)) if f1s else 0.0, 4),
+            "mean_recognition_time_s": round(float(np.mean([float(r["recognition_time_s"]) for r in self.records])), 3),
+            "mean_touches": round(float(np.mean([int(r["n_touches"]) for r in self.records])), 2),
+            "retry_rate": round(sum(1 for r in self.records if r["used_retry"]) / n, 4),
+            "per_class": per_class,
         }
 
 
@@ -2158,6 +2659,11 @@ def merge_and_export_colab_bundle(
                     "meta_file": meta_arc,
                     "peak_keyframe": peak_kf_arc,
                     "vision_label": str(merged_meta.get("vision_label") or ""),
+                    "exploration_id": str(merged_meta.get("exploration_id") or ""),
+                    "step_index": int(merged_meta.get("step_index") or 0),
+                    "region": str(merged_meta.get("region") or ""),
+                    "action_type": str(merged_meta.get("action_type") or "squeeze"),
+                    "operator_id": str(merged_meta.get("operator_id") or ""),
                 }
             )
 

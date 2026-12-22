@@ -384,6 +384,7 @@ def cmd_collect_bag(a):
         spawn=a.spawn,
         auto_tare=not a.no_auto_tare,
         allow_bag_wall=a.allow_bag_wall,
+        require_both_fingers=a.pinch,
     )
     if rc:
         sys.exit(rc)
@@ -473,6 +474,8 @@ def cmd_challenge(a):
         explore=a.explore,
         min_touches=a.min_touches,
         max_touches=a.max_touches,
+        require_both_fingers=a.pinch,
+        fuse_vlm=not a.no_fuse_vlm,
     )
     if rc:
         sys.exit(rc)
@@ -865,6 +868,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--spawn", action="store_true", help="spawn a fresh Rerun window")
     p.add_argument("--no-auto-tare", action="store_true", help="disable rolling glove drift auto-tare")
     p.add_argument("--allow-bag-wall", action="store_true", help="relax Bag-Entry Guard to capture negative bag-wall brushes")
+    p.add_argument("--pinch", action="store_true", help="require at least 2 opposing fingertips in contact (rejects 1-finger idle taps)")
     p.set_defaults(func=cmd_collect_bag)
 
     p = sub.add_parser(
@@ -955,6 +959,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--explore", action="store_true", help="enable Gen-4 Active Tactile Exploration mode (multi-point + adaptive surface slide)")
     p.add_argument("--min-touches", type=int, default=3, help="minimum touches per exploration in --explore mode (default: 3)")
     p.add_argument("--max-touches", type=int, default=5, help="maximum touches per exploration when confidence is low (default: 5)")
+    p.add_argument("--pinch", action="store_true", help="require at least 2 opposing fingertips in contact (ignores 1-finger idle taps)")
+    p.add_argument("--no-fuse-vlm", action="store_true", help="disable open-air Gemini VLM + tactile fusion when --camera is active")
     p.set_defaults(func=cmd_challenge)
 
     p = sub.add_parser("rig", help="send raw commands to the press rig")

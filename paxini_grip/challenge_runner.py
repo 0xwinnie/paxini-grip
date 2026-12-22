@@ -36,6 +36,7 @@ from .blind_classifier import (
     TacNet91Hz,
     evaluate_bag_entry_guard,
     extract_episode_tensors,
+    fuse_vision_tactile_prediction,
     get_exploration_plan,
 )
 from .dataset_recorder import VisuoTactileDatasetRecorder
@@ -473,12 +474,14 @@ def match_vision_to_class(
     if not bt_tokens:
         return None
 
-    # Direct synonym rules for the 5 default mystery classes
+    # Direct synonym rules for default bread & binary soft-bread classes
     synonym_map: Dict[str, Tuple[str, ...]] = {
         "flaky_croissant": ("croissant", "pastry", "flaky", "danish"),
         "raw_dough": ("dough", "unbaked", "raw"),
         "fresh_soft_bun": ("bun", "roll", "brioche", "soft", "milk", "white"),
+        "fresh_soft_bread": ("bun", "roll", "brioche", "soft", "bread", "milk", "white", "loaf", "flatbread", "toast"),
         "fake_foam": ("foam", "sponge", "decoy", "plastic", "synthetic"),
+        "non_bread": ("foam", "sponge", "decoy", "plastic", "bottle", "mouse", "bowl", "hand", "none"),
     }
     for cls in class_names:
         syns = synonym_map.get(cls, ())
@@ -1031,6 +1034,7 @@ def run_collect_bag(
     spawn: bool = False,
     auto_tare: bool = True,
     allow_bag_wall: bool = False,
+    require_both_fingers: bool = False,
 ) -> int:
     """Stream real GEN4 hardware (and optional webcam) and collect ``target`` 91 Hz GOLD episodes."""
     label_slug = "".join(ch.lower() if ch.isalnum() else "_" for ch in str(label).strip()).strip("_")
@@ -1327,6 +1331,7 @@ def run_collect_bag(
                         min_duration_s=0.45,
                         min_peak_fz_n=max(0.50, threshold_n),
                         min_active_taxels=2,
+                        min_active_fingers=(2 if (require_both_fingers and len(all_names) >= 2) else 1),
                     )
 
                 if not guard.accepted:
@@ -1846,6 +1851,8 @@ def run_paper_bag_challenge(
     explore: bool = False,
     min_touches: int = 3,
     max_touches: int = 5,
+    require_both_fingers: bool = False,
+    fuse_vlm: bool = True,
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
     model_p = Path(model_path)
@@ -2460,6 +2467,7 @@ def run_paper_bag_challenge(
                         min_duration_s=0.28,
                         min_peak_fz_n=max(0.60, threshold_n),
                         min_active_taxels=2,
+                        min_active_fingers=(2 if (require_both_fingers and len(all_names) >= 2) else 1),
                         action_type=("slide" if is_slide_step else "squeeze"),
                     )
                     if not guard.accepted:
@@ -2595,6 +2603,30 @@ def run_paper_bag_challenge(
                         last_trial_retry = False
                         active_explore_caps = []
 
+                    # Optional open-air Gemini VLM + PaXini GEN4 fusion (0% vision when --blind or occluded)
+                    vlm_fusion_banner = ""
+                    camera_fooled = False
+                    if (
+                        fuse_vlm
+                        and cam_worker is not None
+                        and not blind
+                        and not is_blind_now
+                        and latest_det is not None
+                        and str(latest_det.source).startswith("gemini")
+                        and (time.monotonic() - float(latest_det.timestamp_s)) <= 6.0
+                    ):
+                        matched_v_cls = match_vision_to_class(latest_det, adapter.class_names, adapter.display_names)
+                        pred, vlm_fusion_banner, camera_fooled = fuse_vision_tactile_prediction(
+                            pred,
+                            vision_has_bread=bool(latest_det.has_bread),
+                            vision_bread_type=str(latest_det.bread_type or ""),
+                            vision_confidence=float(latest_det.confidence),
+                            matched_vision_class=matched_v_cls,
+                            display_names=adapter.display_names,
+                            qa_status_map=adapter.qa_status_map,
+                            spoken_templates=adapter.spoken_templates,
+                        )
+
                     is_uncertain, runner_up, gap_pp = assess_prediction_confidence(
                         pred,
                         min_confidence=min_confidence,
@@ -2657,7 +2689,9 @@ def run_paper_bag_challenge(
                                 silver_applied = True
 
                     runner_disp = adapter.display_names.get(runner_up, runner_up) if runner_up else ""
-                    if silver_applied:
+                    if camera_fooled and vlm_fusion_banner:
+                        status_banner = vlm_fusion_banner
+                    elif silver_applied:
                         status_banner = (
                             f"🥈 Cross-modal **SILVER** auto-verified (`{pred.display_name}` agreed with Vision, "
                             f"weight `0.7`)"
@@ -2669,6 +2703,8 @@ def run_paper_bag_challenge(
                             f"⚠️ **Uncertain** (`{pred.display_name}` `{pred.confidence * 100:.0f}%` vs "
                             f"`{runner_disp}` · margin `{gap_pp:.1f} pp`) — squeeze once more or press `1`-`9` to teach."
                         )
+                    elif vlm_fusion_banner:
+                        status_banner = vlm_fusion_banner
                     else:
                         status_banner = (
                             f"Revealed **{pred.display_name}** (`{pred.confidence * 100:.1f}%`, margin `{gap_pp:.1f} pp`) — "

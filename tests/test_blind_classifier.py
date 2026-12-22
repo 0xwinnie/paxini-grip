@@ -1328,5 +1328,86 @@ class TestGen4ActiveExploration:
         assert "## Paxini Gen-4 Validation Matrix" in md
         assert "| **E** | 4 |" in md
 
+    def test_opposing_pinch_guard_and_vlm_tactile_fusion(self):
+        from paxini_grip.blind_classifier import (
+            BlindPrediction,
+            evaluate_bag_entry_guard,
+            fuse_vision_tactile_prediction,
+        )
+
+        # 1. Single-finger accidental tap rejected when min_active_fingers=2 (--pinch)
+        ts, tax, wr, met, names = _make_synthetic_episode(n_fingers=2, seed=601)
+        wr_one = wr.copy()
+        wr_one[:, 0, :] = 0.0
+        tax_one = tax.copy()
+        tax_one[:, 0, :, :] = 0.0
+        met_one = met.copy()
+        met_one[:, 0, :] = 0.0
+        ep_one = extract_episode_tensors(ts, tax_one, wr_one, met_one, finger_names=names)
+        assert evaluate_bag_entry_guard(ep_one, min_active_fingers=1).accepted is True
+        g_pinch = evaluate_bag_entry_guard(ep_one, min_active_fingers=2)
+        assert g_pinch.accepted is False and "opposing fingers" in g_pinch.reason
+
+        # Both fingers pinching passes cleanly
+        ep_both = extract_episode_tensors(ts, tax, wr, met, finger_names=names)
+        assert evaluate_bag_entry_guard(ep_both, min_active_fingers=2).accepted is True
+
+        def _mk_bin(p_bread: float, ood: bool = False) -> BlindPrediction:
+            p_nb = 1.0 - p_bread
+            cls = "fresh_soft_bread" if p_bread >= p_nb else "non_bread"
+            return BlindPrediction(
+                predicted_class=cls,
+                display_name="Fresh Soft Bread" if cls == "fresh_soft_bread" else "Non-Bread (Reject)",
+                confidence=max(p_bread, p_nb),
+                probabilities={"fresh_soft_bread": p_bread, "non_bread": p_nb},
+                qa_status="UNKNOWN" if ood else ("PASS" if cls == "fresh_soft_bread" else "REJECT"),
+                ood_distance=11.0 if ood else 4.0,
+                ood_threshold=10.0,
+                is_ood=ood,
+                embedding=np.ones((EMBED_DIM,), dtype=np.float32),
+                summary={"compliance_mm2_per_n": 32.0, "springback_pct": 55.0},
+                spoken_text="test",
+                source="tacnet91",
+            )
+
+        # 2. Blindfold mode (vision_has_bread=None) -> 0% vision weight
+        p_raw = _mk_bin(0.62)
+        p_blind, b_blind, fooled_blind = fuse_vision_tactile_prediction(p_raw, vision_has_bread=None)
+        assert p_blind is p_raw and b_blind == "" and fooled_blind is False
+
+        # 3. Camera Fooled: Gemini sees "Soft Roll", PaXini feels 80% non_bread -> tactile OVERRIDES!
+        p_decoy, b_decoy, fooled = fuse_vision_tactile_prediction(
+            _mk_bin(0.20),
+            vision_has_bread=True,
+            vision_bread_type="Soft Roll",
+            vision_confidence=0.90,
+            matched_vision_class="fresh_soft_bread",
+        )
+        assert fooled is True
+        assert p_decoy.predicted_class == "non_bread"
+        assert "CAMERA FOOLED" in b_decoy
+
+        # 4. Agreement / borderline rescue: Gemini sees Soft Roll + PaXini borderline -> Fresh Soft Bread
+        p_ok, b_ok, fooled_ok = fuse_vision_tactile_prediction(
+            _mk_bin(0.55),
+            vision_has_bread=True,
+            vision_bread_type="Soft Roll",
+            vision_confidence=0.90,
+            matched_vision_class="fresh_soft_bread",
+        )
+        assert fooled_ok is False
+        assert p_ok.predicted_class == "fresh_soft_bread"
+        assert p_ok.confidence > 0.62 and "fused" in b_ok
+
+        # 5. Obvious non-bread: Gemini sees No Bread + PaXini borderline -> cleanly rejects as non_bread
+        p_nb, b_nb, _ = fuse_vision_tactile_prediction(
+            _mk_bin(0.52),
+            vision_has_bread=False,
+            vision_confidence=0.90,
+        )
+        assert p_nb.predicted_class == "non_bread"
+        assert "No Bread" in b_nb
+
+
 
 

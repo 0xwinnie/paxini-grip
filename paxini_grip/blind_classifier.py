@@ -983,22 +983,26 @@ def evaluate_bag_entry_guard(
     min_duration_s: float = 0.45,
     min_peak_fz_n: float = 1.0,
     min_active_taxels: int = 4,
+    min_active_fingers: int = 1,
     action_type: str = "squeeze",
     peak_fxy_n: Optional[float] = None,
     min_slide_fz_n: float = 0.45,
     min_slide_fxy_n: float = 0.30,
 ) -> BagGuardResult:
-    """Reject accidental paper-bag wall brushes before classification or recording.
+    """Reject accidental brushes / 1-finger idle taps before classification or recording.
 
     Supports both deliberate squeezes (``action_type="squeeze"``, default) and Gen-4
     surface-sliding explorations (``action_type="slide"``, which allows lighter normal
     force paired with genuine tangential shear ``peak_fxy_n >= min_slide_fxy_n``).
+    When ``min_active_fingers >= 2`` (``--pinch``), rejects single-finger accidental taps.
     """
+    active_fingers = 1
     if isinstance(episode, EpisodeTensors):
         dur = float(episode.duration_s if duration_s is None else duration_s)
         fz = float(episode.peak_fz_n if peak_fz_n is None else peak_fz_n)
         tax = int(episode.active_taxels_peak if active_taxels is None else active_taxels)
         fxy = float(episode.summary.get("peak_fxy_n", 0.0) if peak_fxy_n is None else peak_fxy_n)
+        active_fingers = int(round(float(episode.summary.get("active_fingers", 1.0))))
     else:
         dur = float(
             duration_s
@@ -1019,7 +1023,11 @@ def evaluate_bag_entry_guard(
     act = str(action_type or "squeeze").strip().lower()
     reasons: List[str] = []
     if dur < min_duration_s:
-        reasons.append(f"contact too brief ({dur:.2f}s < {min_duration_s:.2f}s — likely bag-wall brush)")
+        reasons.append(f"contact too brief ({dur:.2f}s < {min_duration_s:.2f}s — likely brief brush)")
+    if int(min_active_fingers) >= 2 and active_fingers < int(min_active_fingers) and act != "slide":
+        reasons.append(
+            f"only {active_fingers}/{int(min_active_fingers)} opposing fingers in contact — pinch with both fingertips"
+        )
 
     if act == "slide":
         slide_tax_min = min(2, int(min_active_taxels))
@@ -1542,6 +1550,175 @@ class _AdapterSnapshot:
     gold_updates: int
     silver_updates: int
     corrections: int
+
+
+_NON_BREAD_CLASS_SLUGS = frozenset({"non_bread", "fake_foam", "water_bottle", "human_hand"})
+
+
+def fuse_vision_tactile_prediction(
+    pred: BlindPrediction,
+    *,
+    vision_has_bread: Optional[bool],
+    vision_bread_type: str = "",
+    vision_confidence: float = 0.0,
+    matched_vision_class: Optional[str] = None,
+    display_names: Optional[Dict[str, str]] = None,
+    qa_status_map: Optional[Dict[str, str]] = None,
+    spoken_templates: Optional[Dict[str, str]] = None,
+    tactile_decoy_override_conf: float = 0.62,
+    vlm_prior_weight: float = 0.25,
+) -> Tuple[BlindPrediction, str, bool]:
+    """Open-air Gemini VLM + PaXini GEN4 tactile fusion with tactile decoy override.
+
+    Design rules:
+    1. When ``vision_has_bread is None`` (blindfold / no webcam / stale frame): 0% vision weight.
+    2. **Tactile always wins on decoys:** if Gemini sees bread (`has_bread=True`), yet PaXini
+       strongly feels a non-bread/decoy (`>= tactile_decoy_override_conf`), PaXini overrides
+       the fooled camera and sets ``camera_fooled=True``.
+    3. **Obvious non-bread rejection:** when Gemini sees `has_bread=False` (empty bowl, mouse,
+       bottle, hand), boosts non-bread class probability (never silently overriding an >=88%
+       tactile bread call).
+    4. **Open-air bread confirmation:** when Gemini sees real bread and PaXini agrees or is
+       borderline (`< tactile_decoy_override_conf` on non-bread), fuses both probabilities cleanly.
+    """
+    if vision_has_bread is None or not pred.probabilities:
+        return pred, "", False
+
+    d_names = display_names or DEFAULT_DISPLAY_NAMES
+    q_map = qa_status_map or DEFAULT_QA_STATUS_MAP
+    s_tmpls = spoken_templates or DEFAULT_SPOKEN_TEMPLATES
+
+    cls_names = list(pred.probabilities.keys())
+    non_bread_classes = [c for c in cls_names if c in _NON_BREAD_CLASS_SLUGS]
+    bread_classes = [c for c in cls_names if c not in _NON_BREAD_CLASS_SLUGS]
+    if not non_bread_classes or not bread_classes:
+        return pred, "", False
+
+    t_probs = np.array([max(0.0, float(pred.probabilities[c])) for c in cls_names], dtype=np.float64)
+    t_sum = float(np.sum(t_probs))
+    if t_sum > 1e-9:
+        t_probs /= t_sum
+    else:
+        t_probs = np.full((len(cls_names),), 1.0 / len(cls_names), dtype=np.float64)
+
+    v_conf = float(np.clip(vision_confidence, 0.0, 1.0))
+    w_vlm = float(np.clip(vlm_prior_weight, 0.05, 0.45)) * max(0.45, v_conf)
+    nb_prob_tactile = float(sum(t_probs[cls_names.index(c)] for c in non_bread_classes))
+    bread_prob_tactile = float(sum(t_probs[cls_names.index(c)] for c in bread_classes))
+
+    # Case A: Gemini sees BREAD on camera
+    if vision_has_bread:
+        # Tactile decoy override: NEVER let a fooled camera override strong PaXini non-bread/decoy feel!
+        if (not pred.is_ood) and (pred.predicted_class in _NON_BREAD_CLASS_SLUGS) and (nb_prob_tactile >= tactile_decoy_override_conf):
+            vis_lbl = vision_bread_type or "bread"
+            banner = (
+                f"🚨 **CAMERA FOOLED!** Gemini saw `{vis_lbl}`, "
+                f"but PaXini GEN4 caught **{pred.display_name}** (`{pred.confidence * 100:.0f}%`) by touch!"
+            )
+            overridden = BlindPrediction(
+                predicted_class=pred.predicted_class,
+                display_name=pred.display_name,
+                confidence=pred.confidence,
+                probabilities=dict(pred.probabilities),
+                qa_status=pred.qa_status,
+                ood_distance=pred.ood_distance,
+                ood_threshold=pred.ood_threshold,
+                is_ood=pred.is_ood,
+                embedding=pred.embedding,
+                summary=dict(pred.summary),
+                spoken_text=f"Camera fooled! Looks like {vis_lbl}, but touch says {pred.display_name}.",
+                source=f"{pred.source}+vlm_override",
+            )
+            return overridden, banner, True
+
+        # Vision + Tactile agree on bread (or rescue a borderline open-air bread squeeze)
+        v_prior = np.zeros_like(t_probs)
+        if matched_vision_class and matched_vision_class in cls_names and matched_vision_class in bread_classes:
+            v_prior[cls_names.index(matched_vision_class)] = 1.0
+        else:
+            for c in bread_classes:
+                v_prior[cls_names.index(c)] = 1.0 / len(bread_classes)
+
+        fused_p = (1.0 - w_vlm) * t_probs + w_vlm * v_prior
+        fused_p /= max(float(np.sum(fused_p)), 1e-9)
+        best_i = int(np.argmax(fused_p))
+        best_cls = cls_names[best_i]
+        best_conf = float(fused_p[best_i])
+        disp = d_names.get(best_cls, _default_display_name(best_cls))
+        # Clear mild borderline OOD when both vision and tactile point to bread
+        clear_ood = pred.is_ood and (best_cls in bread_classes) and (pred.ood_distance <= 1.25 * pred.ood_threshold)
+        eff_ood = False if clear_ood else pred.is_ood
+        qa = "UNKNOWN" if eff_ood else q_map.get(best_cls, "PASS")
+        tmpl = s_tmpls.get(best_cls, _default_spoken_template(best_cls))
+        spoken = format_spoken_reveal(tmpl, display_name=disp, confidence=best_conf, summary=pred.summary, is_ood=eff_ood)
+        vis_lbl = vision_bread_type or "Bread"
+        banner = f"✅ **Gemini (`{vis_lbl}`) + PaXini GEN4** fused → **{disp}** (`{best_conf * 100:.0f}%`)"
+        return (
+            BlindPrediction(
+                predicted_class=best_cls,
+                display_name=disp,
+                confidence=best_conf,
+                probabilities={c: float(p) for c, p in zip(cls_names, fused_p)},
+                qa_status=qa,
+                ood_distance=pred.ood_distance,
+                ood_threshold=pred.ood_threshold,
+                is_ood=eff_ood,
+                embedding=pred.embedding,
+                summary=dict(pred.summary),
+                spoken_text=spoken,
+                source=f"{pred.source}+vlm",
+            ),
+            banner,
+            False,
+        )
+
+    # Case B: Gemini sees NO BREAD on camera (hand, mouse, bottle, bowl, desk)
+    if (not pred.is_ood) and (pred.predicted_class in bread_classes) and (bread_prob_tactile >= 0.88):
+        # Touch is extremely confident it's bread (e.g. bread held slightly outside camera frame)
+        banner = (
+            f"👁️ Camera sees `No Bread` (off-frame?), but PaXini GEN4 strongly feels "
+            f"**{pred.display_name}** (`{pred.confidence * 100:.0f}%`)."
+        )
+        return pred, banner, False
+
+    v_prior = np.zeros_like(t_probs)
+    if "non_bread" in cls_names:
+        v_prior[cls_names.index("non_bread")] = 1.0
+    else:
+        for c in non_bread_classes:
+            v_prior[cls_names.index(c)] = 1.0 / len(non_bread_classes)
+
+    # Slightly stronger non-bread rejection prior when camera clearly sees no bread
+    w_nb = min(0.45, w_vlm + 0.12)
+    fused_p = (1.0 - w_nb) * t_probs + w_nb * v_prior
+    fused_p /= max(float(np.sum(fused_p)), 1e-9)
+    best_i = int(np.argmax(fused_p))
+    best_cls = cls_names[best_i]
+    best_conf = float(fused_p[best_i])
+    disp = d_names.get(best_cls, _default_display_name(best_cls))
+    eff_ood = False if (best_cls in non_bread_classes and pred.is_ood) else pred.is_ood
+    qa = "UNKNOWN" if eff_ood else q_map.get(best_cls, "REJECT")
+    tmpl = s_tmpls.get(best_cls, _default_spoken_template(best_cls))
+    spoken = format_spoken_reveal(tmpl, display_name=disp, confidence=best_conf, summary=pred.summary, is_ood=eff_ood)
+    banner = f"👁️ **Gemini (`No Bread`) + PaXini GEN4** → **{disp}** (`{best_conf * 100:.0f}%`)"
+    return (
+        BlindPrediction(
+            predicted_class=best_cls,
+            display_name=disp,
+            confidence=best_conf,
+            probabilities={c: float(p) for c, p in zip(cls_names, fused_p)},
+            qa_status=qa,
+            ood_distance=pred.ood_distance,
+            ood_threshold=pred.ood_threshold,
+            is_ood=eff_ood,
+            embedding=pred.embedding,
+            summary=dict(pred.summary),
+            spoken_text=spoken,
+            source=f"{pred.source}+vlm_guard",
+        ),
+        banner,
+        False,
+    )
 
 
 class OnlineRecursiveAdapter:

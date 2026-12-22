@@ -18,7 +18,41 @@ Built for **real PaXini PX-6AX GEN4** multidimensional fingertips, visualized **
 | **Reproduce full GPU training + TabPFN-v2 / Chronos benchmark** | Click [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/yichulau/paxini-grip/blob/master/notebooks/train_paper_bag_joint_gen2.ipynb) → **Runtime → Run all** *(auto-pulls public HF dataset, no Drive access needed)* |
 | **Verify exact holdout accuracy & `0.14 ms` CPU latency locally** | `.venv/bin/python scripts/gen3_boost.py eval` *(auto-downloads public `391`-ep HF zip)* |
 | **Watch real 91 Hz 340-taxel 3D fingertip domes in Rerun** | `.venv/bin/python scripts/gen3_boost.py replay` *(auto-downloads + opens Rerun)* |
-| **Run all 178 repo policy, parity & unit tests** | `.venv/bin/python scripts/verify_repo.py` |
+| **Run all 179 repo policy, parity & unit tests** | `.venv/bin/python scripts/verify_repo.py` |
+
+---
+
+## Live Demo Highlight: Open-Air Soft Bread QA (2-Finger Pinch + Gemini VLM — 12 / 12 Frozen Eval)
+
+Using **2 opposing PaXini GEN4 fingertips** (Thumb + Index, `170` 3-axis taxels @ `91 Hz` — matching an industrial 2-finger parallel robot gripper) paired with **Gemini Flash-Lite VLM (`--camera 0`)** in Rerun:
+
+| Live Frozen Benchmark (`--mode eval --reset-online`) | Trials | Accuracy | Avg Confidence | Key 85-Taxel Physics |
+| :--- | :---: | :---: | :---: | :--- |
+| **`fresh_soft_bread` (`PASS`)** | **6 / 6** | **100.0%** | **85.7%** *(75–95%)* | `comp = 29–55 mm²/N`, `kPa/N = 120–158` |
+| **`non_bread` (`REJECT`)** | **6 / 6** | **100.0%** | **82.4%** *(60–91%)* | `comp = 2.5–3.9 mm²/N`, `kPa/N = 219–296` *(incl. soft decoys caught via `kPa/N` + `+vlm_guard`)* |
+| **Total (Frozen, 0 Online Drift)** | **12 / 12** | **100.0% (Macro-F1: 100%)** | **+66.4 pp margin** | **0** false positives · **0** false negatives · **0** 1-finger idle taps |
+
+- **Model (`29.4 KB`, `0.15 ms` CPU):** [models/soft_bread_tacnet.npz](models/soft_bread_tacnet.npz) trained on 72 opposing-pinch episodes (`89.6%` strict 3-touch unseen-specimen CV via [scripts/train_soft_bread_binary.py](scripts/train_soft_bread_binary.py)).
+- **Tactile Decoy Override (`🚨 CAMERA FOOLED`):** Open-air `--camera 0` fuses Gemini Flash-Lite + PaXini GEN4, while strong PaXini non-bread/decoy readings (`>= 62%`) automatically override a fooled camera.
+- **Opposing-Pinch Guard (`--pinch`):** Requires both fingertips in contact so accidental 1-finger taps never trigger false verdicts.
+
+**Run the live Open-Air Soft Bread QA demo (2-touch consensus + Gemini VLM + Rerun):**
+```bash
+# Live Learning Mode (adapts on feedback)
+.venv/bin/paxini-grip challenge \
+  --model models/soft_bread_tacnet.npz \
+  --online-state models/soft_bread_online_state.npz \
+  --camera 0 --pinch --votes 2 --mode learn --calibrate --audio --spawn
+
+# Frozen Evaluation Mode (reproduces objective Accuracy / Macro-F1 scoreboard)
+.venv/bin/paxini-grip challenge \
+  --model models/soft_bread_tacnet.npz \
+  --online-state models/soft_bread_online_state.npz \
+  --reset-online --camera 0 --pinch --votes 2 --mode eval --calibrate --audio --spawn
+
+# 3D Soft Bread Digital Twin + Golden Freshness Band + Calibrated Non-Bread Gate
+.venv/bin/paxini-grip map --camera 0 --pinch --calibrate --audio --spawn
+```
 
 ---
 
@@ -132,13 +166,13 @@ paxini-grip challenge --calibrate --camera 0 --audio
 - `u` — Undo last online update
 - `q` — Save online state & exit cleanly
 
-### 3. Collect New Labeled Training Data (Optional Camera RGB Keyframes)
+### 3. Collect New Labeled Training Data (Open-Air + Optional Webcam Keyframes)
 ```bash
-# Collect 15 squeezes on specimen A, then 15 on specimen B (varies grip & force 2-6 N)
-paxini-grip collect-bag --label flaky_croissant --sample-id croissant_A --target 15 --calibrate --camera 0 --audio
-paxini-grip collect-bag --label fake_foam --sample-id foam_A --target 15 --calibrate --camera 0 --audio
+# Collect 15 opposing-pinch squeezes per specimen (varies grip & force ~2-6 N)
+paxini-grip collect --label fresh_soft_bread --sample-id soft_bread_B --target 15 --pinch --calibrate --camera 0 --audio
+paxini-grip collect --label non_bread --sample-id non_bread_soft --target 15 --pinch --calibrate --camera 0 --audio
 ```
-*(Pass `--label auto --camera 0` for hands-free Gemini VLM auto-labeling during collection.)*
+*(Pass `--label auto --camera 0` for hands-free Gemini VLM auto-labeling during collection; `collect-bag` remains supported as an alias.)*
 
 ### 4. Export & Train on Google Colab T4 GPU (`Gen N → Gen N+1`)
 ```bash

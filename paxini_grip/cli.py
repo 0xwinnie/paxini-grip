@@ -843,8 +843,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_calibrate_gate)
 
     p = sub.add_parser(
-        "collect-bag",
-        help="collect 91 Hz GOLD Paper-Bag Challenge tactile episodes on real GEN4 hardware",
+        "collect",
+        aliases=["collect-bag"],
+        help="collect 91 Hz GOLD labeled tactile + webcam episodes on real GEN4 hardware",
     )
     p.add_argument("--label", required=True, help="target object class label (e.g. pretzel, fake_foam, or 'auto' with --camera)")
     p.add_argument("--sample-id", default=None, help="physical specimen ID for honest train/test grouping (auto if omitted)")

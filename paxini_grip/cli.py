@@ -874,7 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-id", default=None, help="physical specimen ID for honest train/test grouping (auto if omitted)")
     p.add_argument("--explorations", type=int, default=5, help="number of complete multi-region explorations to collect (default: 5)")
     p.add_argument("--out", type=Path, default=Path("data/datasets/paper_bag_gen4"), help="output dataset directory")
-    p.add_argument("--operator", default="", help="operator name for cross-operator validation tracking")
+    p.add_argument("--operator", "--operator-id", dest="operator", default="", help="operator name for cross-operator validation tracking")
     p.add_argument("--ports", default=None, help="comma-separated Paxini ports (auto-detects all boards if omitted)")
     p.add_argument("--baud", type=int, default=921600)
     p.add_argument("--calibrate", action="store_true", help="zero all connected boards before capture")

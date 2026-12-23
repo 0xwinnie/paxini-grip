@@ -26,6 +26,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from functools import lru_cache
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -713,6 +714,282 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         show_arrows=not args.no_arrows,
         no_viewer=args.no_viewer,
     )
+
+
+# Blind Challenge — all visible controls are native Rerun entity selections.
+_GAME_INK = "#10262C"
+_GAME_MINT = "#70E8BE"
+_GAME_PAPER = "#F2F7F4"
+_GAME_MUTED = "#A4C2BF"
+_GAME_AMBER = "#FFCE7C"
+
+
+@lru_cache(maxsize=100)
+def _game_font(size, bold=False):
+    from PIL import ImageFont
+    face = "Arial Bold.ttf" if bold else "Arial.ttf"
+    for path in ("/System/Library/Fonts/Supplemental/" + face, face,
+                 "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default(size=size)
+
+
+def _tile(w, h, background):
+    from PIL import Image, ImageDraw
+    image = Image.new("RGB", (w, h), background)
+    draw = ImageDraw.Draw(image)
+
+    def label(x, y, text, size, color=_GAME_PAPER, bold=False, width=None, anchor="lm"):
+        font = _game_font(size, bold)
+        while width and font.getlength(str(text)) > width and size > 12:
+            size -= 1
+            font = _game_font(size, bold)
+        draw.text((x, y), str(text), font=font, fill=color, anchor=anchor)
+    return image, draw, label
+
+
+def _game_button(label, width, color, dark=False):
+    image, draw, text = _tile(width, 84, _GAME_INK)
+    draw.rounded_rectangle((5, 5, width-6, 78), radius=15, fill=color)
+    text(width//2, 41, label, 31, _GAME_INK if dark else "white", True, width-34, "mm")
+    return image
+
+
+def _game_card(game, explorer, pred, names, faults=()):
+    image, d, text = _tile(816, 590, _GAME_INK)
+    mint, muted, amber = _GAME_MINT, _GAME_MUTED, _GAME_AMBER
+    phase = game.phase
+    reveal = phase in ("result", "choose", "confirm", "scored")
+    text(38, 43, f"ROUND   {max(1, game.round):02d}", 22, mint, True)
+    text(775, 43, "FROZEN EVAL    /    CAMERA OFF", 19, muted, True, anchor="rm")
+    d.line((38, 78, 777, 78), fill="#355157", width=2)
+    if reveal:
+        pending = game.pending
+        uncertain = pending["is_uncertain"] or pending["is_ood"]
+        title = "Unknown material" if pending["is_ood"] else names[pred.predicted_class]
+        intro = "LOW CONFIDENCE   /   BEST MATCH" if uncertain else "AI PREDICTION"
+        if phase == "choose":
+            title, intro = "Select the actual object", "CORRECT THE PREDICTION"
+        if phase == "confirm":
+            title, intro = names[game.choice], "CONFIRM ACTUAL OBJECT"
+        if phase == "scored":
+            title = names[game.choice] if game.choice else "Round skipped"
+            intro = ("RECORDED   /   CORRECT" if game.records[-1].get("correct")
+                     else "RECORDED   /   MISSED") if game.choice else "NOT SCORED"
+        text(38, 115, intro, 22, amber if uncertain else mint, True)
+        text(38, 176, title, 53, bold=True, width=740)
+        for j, (key, p) in enumerate(sorted(pred.probabilities.items(), key=lambda kv: -kv[1])[:3]):
+            y = 245 + j*50
+            text(38, y, names.get(key, key), 24, width=269)
+            d.rounded_rectangle((321, y-7, 670, y+7), 7, fill="#29464A")
+            d.rounded_rectangle((321, y-7, 321+max(2, int(349*p)), y+7), 7,
+                                fill=mint if j == 0 else "#95B4B8")
+            text(777, y, f"{100*p:.1f}%", 24, bold=True, anchor="rm")
+        s = pred.summary
+        for x, lab, val in [(38, "TOUCHES", str(game.touch_count)),
+                            (224, "REBOUND", f"{s.get('springback_pct',0):.0f}%"),
+                            (407, "SHEAR RATIO", f"{s.get('shear_ratio_mu',0):.2f}"),
+                            (621, "AREA / FORCE", f"{s.get('compliance_mm2_per_n',0):.1f} mm²/N")]:
+            text(x, 416, lab, 18, muted, True)
+            text(x, 455, val, 27, bold=True)
+        hint = {"result": "Is the prediction correct?" if not pending['is_ood'] else "Label this object or skip it.",
+                "choose": "Choose a class below. You can review before saving.",
+                "confirm": "Submit this label to score the round.",
+                "scored": "Saved locally. Model unchanged. Ready for another object."}[phase]
+    else:
+        index = len(explorer.observations)
+        region, action, prompt = explorer.planned_step()
+        title = {"zeroing":"Hold still", "ready": "Ready to play?", "arming": "Lift your fingers",
+                 "playing": region.replace("_", " ").title(), "paused": "Round paused",
+                 "stopped": "Session saved"}[phase]
+        intro = {"zeroing":"ZEROING ALL FINGERS", "ready": "PURE TOUCH   /   BLIND CHALLENGE", "arming": "WAITING FOR RELEASE",
+                 "paused": "ON HOLD", "playing": f"TOUCH  {index+1:02d}    /    {action.upper()}",
+                 "stopped": "FINISHED"}[phase]
+        text(38, 132, intro, 22, mint, True)
+        text(38, 211, title, 59, bold=True, width=740)
+        if phase in ("ready", "stopped"):
+            lines = [f"Explore one object in {explorer.min_touches} to {explorer.max_touches} touches.",
+                     "Release fully after each touch.", "Check the prediction and score the round."]
+            if phase == "stopped":
+                lines = ["Session closed.", "Scores saved in data/sessions.", game.path.name]
+            for j, line in enumerate(lines):
+                y = 302 + 64*j
+                d.ellipse((38, y-20, 78, y+20), fill="#264B49")
+                text(58, y, j+1, 22, mint, True, anchor="mm")
+                text(98, y, line, 27, width=660)
+        else:
+            for j in range(explorer.max_touches):
+                step = 738 / explorer.max_touches
+                d.rounded_rectangle((38+j*step, 277, 38+(j+1)*step-6, 291), 5,
+                                    fill=mint if j<index else amber if j==index else "#345056")
+            text(38, 338, f"{index} accepted    /    {explorer.min_touches} required    /    {explorer.max_touches} max", 23, muted)
+            import textwrap
+            lines = textwrap.wrap(prompt if phase == "playing" else "Keep all fingers clear until the next cue.", 47)
+            for j,line in enumerate(lines):
+                text(38, 402+40*j, line, 29, width=732)
+        hint = game.message or {"zeroing":"Hold still.", "ready":"Place the object within reach. Click Start round.",
+               "arming":"Wait for a steady baseline.", "playing":"Release fully before moving to the next point.",
+               "paused":"Resume to continue this round.", "stopped":"You can close the viewer."}[phase]
+    if phase == "arming" and game.blocked and game.message in ("", "Zero complete.", "Contact too long. Release fully and retry."):
+        hint = game.blocked + " active. If clear, click Zero."
+    if phase == "playing" and game.blocked:
+        hint = game.blocked + " detected. Release fully."
+    if faults:
+        hint = "Check sensor: " + ", ".join(faults)
+    d.rounded_rectangle((29, 506, 786, 563), 12, fill="#233F43")
+    text(50, 535, game.error or hint, 24, amber if faults or game.error or game.message else mint, True, 697)
+    return image
+
+
+class GameViewer:
+    """Use a dedicated local Rerun viewer. Never block the sensor loop on a selection RPC."""
+    def __init__(self, rr, specs, game, names, dev_blueprint):
+        import socket
+        import threading
+        from queue import SimpleQueue
+        self.rr, self.specs, self.game = rr, specs, game
+        self.names, self.dev_blueprint = names, dev_blueprint
+        self.last_layout = self.last_card = self.last_score = None
+        self.events = SimpleQueue()
+        self.closing = threading.Event()
+        self.visible = ()
+        self.last_meter = 0.
+        self.last_readings = None
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.viewer = rr.Viewer.spawn(port=port, memory_limit="700MiB", server_memory_limit="100MiB",
+                                      hide_welcome_screen=True, detach_process=False)
+        rr.init("PaXini Blind Challenge")
+        rr.connect_grpc(self.viewer.url)
+        print(f"[GAME] Rerun {self.viewer.url} | Scores: {game.path}", flush=True)
+        self.thread = threading.Thread(target=self._listen, daemon=True)
+        self.thread.start()
+
+    def _listen(self):
+        previous = ""
+        misses = 0
+        while not self.closing.wait(.08):
+            try:
+                items = self.viewer.get_selection().items
+                misses = 0
+            except Exception:
+                misses += 1
+                if misses >= 4:
+                    self.events.put("closed")
+                    return
+                continue
+            path = getattr(items[0], "entity_path", "").strip("/") if len(items)==1 else ""
+            if path != previous and path.startswith("controls/"):
+                action = path.split("/")[-1]
+                if action in self.visible:
+                    self.events.put(action)
+            previous = path
+
+    def poll(self):
+        if not self.events.empty():
+            action = self.events.get()
+            if action == "closed" or action in self.visible:
+                return action
+        return None
+
+    def image(self, entity, img, static=False):
+        frame = self.rr.Image(np.array(img))
+        # Buttons can resize between screens. JPEG streams require fixed dimensions.
+        self.rr.log(entity, frame if static else frame.compress(jpeg_quality=93), static=static)
+
+    def _layout(self):
+        rr, bp, game = self.rr, self.rr.blueprint, self.game
+        def panel(path):
+            return bp.Spatial2DView(origin=path, titlebar=False, tooltips=False, rulers=False,
+                                    background=(16, 38, 44))
+        actions = game.actions()
+        labels = {"zero":"Zero  /  fingers clear", "cancel":"Cancel", "dev":"Dev Mode", "game":"Game Mode", "stop":"Stop & Save", "yes":"Correct",
+                  "no":"Incorrect", "next":"Next round", "start":"Start round", "skip":"Skip",
+                  "back":"Back", "resume":"Resume", "pause":"Pause", "choose":"True class", "submit":"Confirm label"}
+        labels.update({"pick_"+str(i):self.names[k] for i,k in enumerate(game.classes)})
+        def button(key, width):
+            color = {"zero":"#315263","stop":"#873D42","no":"#943E44","back":"#35525D","skip":"#35525D",
+                     "dev":"#315263","pause":"#855815"}.get(key,_GAME_MINT)
+            self.image("controls/"+key, _game_button(labels[key], width, color, color==_GAME_MINT), True)
+            return panel("controls/"+key)
+        switch = "game" if game.dev else "dev"
+        self.visible = tuple(set(actions + [switch, "stop"]))
+        top = bp.Horizontal(panel("play/score"),button(switch,262),button("stop",262),column_shares=[970,262,262])
+        if game.dev:
+            body = self.dev_blueprint(self.specs).root_container
+            rows, shares = [top,body],[.1,.9]
+        else:
+            domes = [bp.Spatial3DView(origin=f"sensor/{slug}/surface", name=name.replace("-Tip",""),
+                      line_grid=bp.LineGrid3D(visible=False), background=(16,38,44)) for name,slug in self.specs]
+            mid = (len(domes)+1)//2
+            sensors = [bp.Horizontal(*domes[:mid])]
+            if domes[mid:]:
+                sensors.append(bp.Horizontal(*domes[mid:]))
+            left = bp.Vertical(*sensors, panel("play/forces"), row_shares=[1]*len(sensors)+[.42])
+            body = bp.Horizontal(left,panel("play/card"),column_shares=[.47,.53])
+            rows, shares = [top,body], [1,7]
+            if game.phase == "choose":
+                cut = (len(actions)+1)//2
+                for group in [actions[:cut],actions[cut:]]:
+                    rows.append(bp.Horizontal(*[button(k,380) for k in group]))
+                    shares.append(1)
+            else:
+                rows.append(bp.Horizontal(*[button(k,1490//len(actions)) for k in actions]))
+                shares.append(1)
+        rr.send_blueprint(bp.Blueprint(bp.Vertical(*rows,row_shares=shares),
+                          bp.TimePanel(state="collapsed"), bp.BlueprintPanel(state="collapsed"),
+                          bp.SelectionPanel(state="collapsed"),auto_layout=False,auto_views=False),
+                          make_active=True,make_default=True)
+
+    def render(self, explorer, pred, faults=()):
+        g = self.game
+        layout = (g.dev,tuple(g.actions()))
+        if layout != self.last_layout:
+            self._layout()
+            self.last_layout = layout
+        score = (g.dev,len(g.records),len(g.tracker.records),g.phase)
+        if score != self.last_score:
+            img, d, txt = _tile(970,84,_GAME_INK)
+            txt(23,29,"PaXini    /    "+("DEV MODE" if g.dev else "GAME MODE"),26,_GAME_MINT,True)
+            txt(23,61,"Switching modes ends an unfinished round.",20,_GAME_MUTED)
+            correct = sum(bool(r['correct']) for r in g.tracker.records)
+            total = len(g.tracker.records)
+            txt(942,41,f"SCORE    {correct} / {total}      "+(f"{correct/total:.0%}" if total else "—"),30,bold=True,anchor="rm")
+            self.image("play/score",img)
+            self.last_score=score
+        card = (g.phase,g.blocked if g.phase in ("playing","arming") else "",g.round,g.choice,g.error,g.message,len(explorer.observations),faults)
+        if not g.dev and card != self.last_card:
+            self.image("play/card",_game_card(g,explorer,pred,self.names,faults))
+            self.last_card=card
+
+    def meter(self, t, forces, metrics):
+        if self.game.dev or t-self.last_meter < .12:
+            return
+        self.last_meter=t
+        readings = tuple((name.split("-")[0],round(forces[name][2],1),round(metrics[name]["area_mm2"])) for name,_ in self.specs)
+        if self.last_readings == readings:
+            return
+        self.last_readings=readings
+        img,d,txt=_tile(690,96,_GAME_INK)
+        w=690/len(readings)
+        for i,(name,fz,area) in enumerate(readings):
+            x=w*i+17
+            txt(x,24,name+"   "+str(area)+" mm²",17,_GAME_MUTED,width=w-26)
+            txt(x,60,f"{fz:.1f} N",29,_GAME_MINT,True)
+            d.rectangle((x,84,x+w-30,88),fill="#395458")
+            d.rectangle((x,84,x+(w-30)*min(1,max(0,fz)/15),88),fill=_GAME_MINT)
+        self.image("play/forces",img)
+
+    def close(self):
+        self.closing.set()
+        try:
+            self.rr.disconnect()
+        finally:
+            self.viewer.quit(wait=False)
 
 
 if __name__ == "__main__":

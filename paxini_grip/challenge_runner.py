@@ -1853,8 +1853,20 @@ def run_paper_bag_challenge(
     max_touches: int = 5,
     require_both_fingers: bool = False,
     fuse_vlm: bool = True,
+    game_mode: bool = False,
 ) -> int:
     """Run the live 100% Rerun Paper-Bag Blindfolded Tactile Challenge on real GEN4 hardware."""
+    eval_tracker = None
+    is_eval_mode = False
+    game = game_view = None
+    if game_mode:
+        if no_viewer or camera_index is not None:
+            raise ValueError("--game requires Rerun and blind operation without --camera")
+        if reset_online:
+            raise ValueError("--game never resets saved learning state. Omit --reset-online.")
+        from .game_session import GameSession
+        from .rerun_ui import GameViewer
+        blind, explore, mode = True, True, "eval"
     model_p = Path(model_path)
     state_p = Path(online_state_path)
     live_dir = Path(live_dataset_dir)
@@ -1863,6 +1875,8 @@ def run_paper_bag_challenge(
         backbone = TacNet91Hz.load(model_p)
         print(f"Loaded TacNet91Hz Gen {backbone.model_generation} from {model_p} ({len(backbone.class_names)} classes)")
     else:
+        if game_mode:
+            raise FileNotFoundError(model_p)
         backbone = TacNet91Hz.create_bootstrap_model()
         print(f"Model {model_p} not found — running physics-calibrated Bootstrap TacNet91Hz (Gen 0)")
 
@@ -1875,7 +1889,7 @@ def run_paper_bag_challenge(
             except OSError:
                 pass
         print("Reset Tier-1 online state (--reset-online).")
-    elif state_p.exists():
+    elif not game_mode and state_p.exists():
         if adapter.load_state(state_p):
             print(
                 f"Restored Tier-1 online state from {state_p} "
@@ -1927,8 +1941,12 @@ def run_paper_bag_challenge(
 
         metrics_by_name: Dict[str, Dict[str, float]] = {}
         if rr is not None:
-            _connect_or_spawn_rerun(rr, "paxini_paper_bag_challenge", spawn=spawn, no_viewer=False)
-            rr.send_blueprint(build_challenge_blueprint(finger_specs), make_active=True, make_default=True)
+            if game_mode:
+                game = GameSession(DEFAULT_CHALLENGE_LOG_DIR, adapter.class_names, EvaluationSessionTracker())
+                game_view = GameViewer(rr, finger_specs, game, adapter.display_names, build_challenge_blueprint)
+            else:
+                _connect_or_spawn_rerun(rr, "paxini_paper_bag_challenge", spawn=spawn, no_viewer=False)
+                rr.send_blueprint(build_challenge_blueprint(finger_specs), make_active=True, make_default=True)
             rr.set_time("session_s", duration=0.0)
 
             # Static signal styles
@@ -2043,6 +2061,8 @@ def run_paper_bag_challenge(
                 ),
             )
             _log_evolution_curve(rr, adapter)
+            if game_view:
+                game_view.render(explorer, latest_pred, latest_faults)
 
         if rr is not None:
             if cam_worker is None:
@@ -2093,6 +2113,43 @@ def run_paper_bag_challenge(
 
                 # 1. Poll 1-key live feedback controls
                 ch = key_reader.poll_key()
+                if game_view:
+                    action = game_view.poll()
+                    if action == "closed":
+                        print("[GAME] Viewer closed. Ending session.")
+                        break
+                    if ch in ("q", "Q"):
+                        action = "stop"
+                    if not game.dev:
+                        if game.phase == "result" and ch in ("y", "Y", "\r", "\n"):
+                            action = "yes"
+                        elif game.phase in ("result", "choose") and ch and ch in "123456789" and int(ch)<=len(game.classes):
+                            game.phase = "choose"
+                            action = "pick_" + str(int(ch)-1)
+                        ch = None
+                    if action:
+                        ch = None
+                        directive = game.act(action)
+                        if directive == "quit":
+                            print("[GAME] Saved", game.path, flush=True)
+                            break
+                        if directive in ("start", "switch"):
+                            in_contact = False
+                            release_start_t = None
+                            last_feedback_applied = True
+                            latest_pred = last_captured = latest_explore_status = None
+                            latest_uncertain = False
+                            latest_runner_up, latest_gap_pp = "", 0.
+                            active_explore_caps = []
+                            last_exploration_caps = []
+                            voter.reset()
+                            explorer.start_new()
+                            status_banner = "Ready for active exploration."
+                        if game.phase == "scored" and directive == "change":
+                            last_feedback_applied = True
+                            announcer.chime("confirm")
+                        print(f"[GAME] {action} -> {game.phase} | scored={len(game.tracker.records)}", flush=True)
+                        _refresh_rerun_cards(t_now)
                 if ch is not None:
                     if ch in ("q", "Q"):
                         print("\n[challenge] Exiting cleanly...")
@@ -2327,6 +2384,22 @@ def run_paper_bag_challenge(
                 tick_fxy_sum = 0.0
                 tick_active_count = 0
 
+                if game and game.phase == "zeroing":
+                    raw = {}
+                    for name, (worker, mod) in finger_binding.items():
+                        _, forces, dist = snaps[worker.board_idx]
+                        raw[name] = (forces.get(mod, (0., 0., 0.)), dist.get(mod, []))
+                    result = game.zero.sample(t_now, raw, any(w.snapshot_faults() for w in workers))
+                    if result is not None:
+                        game.phase = game.after_zero
+                        game.quiet_since = None
+                        game.message = result
+                        if result == "OK":
+                            tare_tracker = AutoTareTracker(all_names, enabled=auto_tare)
+                            game.message = "Zero complete."
+                            game_view.last_readings = None
+                        print("[GAME] Zero:", result, flush=True)
+
                 is_slide_step = (
                     explorer is not None
                     and enroll_target_name is None
@@ -2338,8 +2411,10 @@ def run_paper_bag_challenge(
                     w, raw_mod = finger_binding[name]
                     _, forces, dist = snaps[w.board_idx]
                     rfx, rfy, rfz = forces.get(raw_mod, (0.0, 0.0, 0.0))
-                    fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                     pts = dist.get(raw_mod, [])
+                    if game:
+                        (rfx, rfy, rfz), pts = game.zero.apply(name, (rfx, rfy, rfz), pts)
+                    fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                     frame_forces[name] = (fx, fy, fz)
                     frame_pts[name] = pts
                     # Match strict collect-bag contact gating (relaxed=False) for squeezes,
@@ -2360,7 +2435,15 @@ def run_paper_bag_challenge(
 
                     # Always keep metrics fresh while in contact (prevents stale cross-squeeze
                     # area/kPa from inactive fingers leaking into ep_metrics).
-                    if is_active or was_active[name] or in_contact:
+                    if game and not game.dev and not is_active:
+                        # Remove the last pressure footprint when the finger releases.
+                        if was_active[name]:
+                            idle = [(0, 0, 0)] * n_pts_by_name[name]
+                            m = compute_contact_metrics(coords_by_name[name], 0., 0., 0., idle, len(idle))
+                            metrics_by_name[name] = m
+                            log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m,
+                                             idle, show_arrows=show_arrows)
+                    elif is_active or was_active[name] or in_contact:
                         m = compute_contact_metrics(coords_by_name[name], fx, fy, fz, pts, n_pts_by_name[name])
                         metrics_by_name[name] = m
                         if rr is not None and (is_active or was_active[name]):
@@ -2374,6 +2457,29 @@ def run_paper_bag_challenge(
                                 show_arrows=show_arrows,
                             )
                     was_active[name] = is_active
+
+                if game_view:
+                    faults = tuple(sorted({f for w in workers for f in w.snapshot_faults()}))
+                    game_view.meter(t_now, frame_forces, metrics_by_name)
+                    if not game.dev:
+                        latest_faults = faults
+                        touching = bool(currently_active)
+                        game.blocked = ", ".join(n.split("-")[0] for n in currently_active)
+                        before = game.phase
+                        allow = game.accepts(t_now, touching, bool(faults))
+                        if before != game.phase:
+                            print("[GAME]", game.phase, flush=True)
+                        game_view.render(explorer, latest_pred, faults)
+                        if not allow:
+                            in_contact = False
+                            release_start_t = None
+                            continue
+                        if in_contact and t_now-contact_start_t >= 5.5:
+                            game.message = "Contact too long. Release fully and retry."
+                            game.arm()
+                            in_contact = False
+                            release_start_t = None
+                            continue
 
                 # Strap-deadlock guard (5.5 s continuous contact)
                 force_release = False
@@ -2453,6 +2559,8 @@ def run_paper_bag_challenge(
                     release_start_t = None
 
                     if len(ep_ts) < 5:
+                        if game and not game.dev:
+                            game.message = "Touch too short. Try again."
                         continue
 
                     ep = extract_episode_tensors(
@@ -2471,6 +2579,8 @@ def run_paper_bag_challenge(
                         action_type=("slide" if is_slide_step else "squeeze"),
                     )
                     if not guard.accepted:
+                        if game and not game.dev:
+                            game.message = "Retry this touch. " + guard.reason
                         status_banner = f"⛔ Bag-Entry Guard ignored brush: {guard.reason}"
                         print(f"  [BAG GUARD] Ignored: {guard.reason}")
                         announcer.chime("reject")
@@ -2545,6 +2655,9 @@ def run_paper_bag_challenge(
                         )
                         active_explore_caps.append((cap, p_reg, p_act))
                         latest_explore_status = exp_status
+                        if game and not game.dev:
+                            game.touch_count = exp_status.n_touches
+                            game.message = ""
                         if not exp_status.is_complete:
                             latest_pred = exp_status.fused_prediction
                             status_banner = exp_status.next_prompt
@@ -2638,6 +2751,9 @@ def run_paper_bag_challenge(
                     latest_gap_pp = gap_pp
                     last_captured = cap
                     last_feedback_applied = False
+                    if game and not game.dev:
+                        game.reveal(pred, last_exploration_id, last_trial_touches,
+                                    last_trial_elapsed_s, last_trial_retry, is_uncertain)
 
                     t_row = _append_challenge_telemetry_jsonl(
                         telem_path,
@@ -2732,7 +2848,9 @@ def run_paper_bag_challenge(
                         if is_uncertain
                         else pred.spoken_text
                     )
-                    print(f"           \"{spoken_line}\"")
+                    if game and not game.dev and (is_uncertain or pred.is_ood):
+                        spoken_line = "Uncertain. Please check the result."
+                    print(f'           "{spoken_line}"')
                     if silver_applied:
                         print(f"           [SILVER AUTO-VERIFIED] Agreed with Vision ({latest_det.bread_type if latest_det else ''})")
 
@@ -2772,4 +2890,8 @@ def run_paper_bag_challenge(
             cam_worker.close()
         for w in workers:
             w.close()
+        if game_view:
+            if game.phase != "stopped" and game.act("stop") == "error":
+                print("[GAME] Could not save final status.")
+            game_view.close()
     return 0

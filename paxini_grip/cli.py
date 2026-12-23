@@ -472,6 +472,7 @@ def cmd_challenge(a):
         telemetry_log_path=a.telemetry_log,
         mode=a.mode,
         explore=a.explore,
+        game_mode=a.game,
         min_touches=a.min_touches,
         max_touches=a.max_touches,
         require_both_fingers=a.pinch,
@@ -956,6 +957,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-margin", type=float, default=10.0, help="minimum top-1 vs top-2 margin in percentage points before flagging UNCERTAIN (default: 10.0)")
     p.add_argument("--telemetry-log", type=Path, default=None, help="optional JSONL path for automatic per-squeeze telemetry logging")
     p.add_argument("--mode", choices=["learn", "eval"], default="learn", help="learn (live Tier-1 adaptation) or eval (strictly frozen model scoreboard)")
+    p.add_argument("--game", action="store_true", help="open interactive Game / Dev views in a dedicated Rerun window (frozen, blind exploration)")
     p.add_argument("--explore", action="store_true", help="enable Gen-4 Active Tactile Exploration mode (multi-point + adaptive surface slide)")
     p.add_argument("--min-touches", type=int, default=3, help="minimum touches per exploration in --explore mode (default: 3)")
     p.add_argument("--max-touches", type=int, default=5, help="maximum touches per exploration when confidence is low (default: 5)")

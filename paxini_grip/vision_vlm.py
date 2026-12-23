@@ -1256,3 +1256,46 @@ class WebcamVisionWorker:
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+
+
+def verify_collection_bread(det):
+    """Return a blocking reason unless bread was independently detected."""
+    if det is None or det.source != "gemini" or det.error:
+        return "Scan unavailable. Check Gemini access and retry."
+    if not det.has_bread or not det.bbox_xyxy or det.silhouette_mask is None:
+        return "No bread detected. Show the whole bread and scan again."
+    if not np.isfinite(det.confidence) or det.confidence < .75:
+        return "Low confidence. Move closer and scan again."
+    return ""
+
+
+def collection_bread_family(bread_type: str) -> str:
+    """Map a confirmed bread to a collection protocol, without inferring staleness."""
+    import re
+
+    family_terms = {
+        "pretzel": ("pretzel", "brezel"),
+        "flaky_croissant": ("croissant", "pain au chocolat"),
+        "baguette": ("baguette", "french stick", "french bread", "banh mi"),
+        "raw_dough": ("dough",),
+        "toast": ("toast", "slice", "sliced", "sandwich bread"),
+        "fresh_soft_bun": ("bun", "buns", "roll", "rolls", "brioche", "milk bread", "soft bread", "bao"),
+    }
+    name = " " + " ".join(re.findall(r"[a-z]+", bread_type.lower())) + " "
+    for family, terms in family_terms.items():
+        if any(" " + term + " " in name for term in terms):
+            return family
+    return "other_bread"
+
+
+def scan_collection_bread(frame):
+    """One operator-initiated camera check. Never substitute foreground segmentation."""
+    key = load_gemini_api_key()
+    if not key:
+        return None, "Gemini key missing. Configure it, then retry."
+    try:
+        det = detect_bread_gemini(frame, key, model=load_gemini_model())
+        return det, verify_collection_bread(det)
+    except Exception:
+        # Requests exceptions may contain credentials. Keep them out of the UI and logs.
+        return None, "Gemini unavailable. Check connection and API access, then retry."

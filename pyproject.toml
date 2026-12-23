@@ -27,7 +27,7 @@ paxini-sdk = ["paxini-sdk>=0.1.0"]
 parquet = ["pyarrow>=10"]
 game = ["rerun-sdk>=0.46.1", "Pillow>=10.1", "paxini-sdk>=0.1.0"]
 viz = ["rerun-sdk>=0.18.0"]
-vision = ["opencv-python-headless>=4.8"]
+vision = ["opencv-python-headless>=4.8", "requests>=2.31"]
 dev = ["pytest>=8.0.0", "paxini-sdk>=0.1.0", "pyarrow>=10", "rerun-sdk>=0.18.0", "opencv-python-headless>=4.8"]
 
 [project.scripts]

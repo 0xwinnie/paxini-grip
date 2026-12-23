@@ -1487,6 +1487,14 @@ def run_collect_explore(
     ``region``, ``action_type`` (``squeeze`` | ``slide``), and ``step_index``.
     Works seamlessly on 2-finger (170 taxels / 510 ch) or 4-finger (340 taxels / 1,020 ch) gloves.
     """
+    from uuid import uuid4
+    from .game_session import GloveZero
+    from .rerun_ui import CollectionGuide
+
+    guide = None
+    zero = GloveZero()
+    zeroing = zero_failed = False
+    zero_count = 0
     plan = get_exploration_plan(label)
     n_explorations = max(1, int(explorations))
     steps_per_exp = len(plan)
@@ -1528,9 +1536,9 @@ def run_collect_explore(
         if camera_index is not None:
             cam_worker = WebcamVisionWorker(
                 camera_index=camera_index,
-                api_key=None,
+                api_key="",  # Explicit local CV. None reads an ambient Gemini key.
                 model=DEFAULT_GEMINI_MODEL,
-                vlm_interval_s=9999.0,
+                vlm_interval_s=1.8,
                 aruco_finger_map=build_aruco_finger_map(all_names),
             ).open()
             print(f"Camera {camera_index} active for exploration keyframes.")
@@ -1545,11 +1553,21 @@ def run_collect_explore(
 
         if rr is not None:
             _connect_or_spawn_rerun(rr, "paxini_collect_explore", spawn=spawn, no_viewer=False)
+            if hasattr(rr, "Viewer") and hasattr(rr.Viewer, "get_selection"):
+                try:
+                    import PIL
+                except ImportError:
+                    print("Install the game extra to enable the interactive collection guide.")
+                else:
+                    guide = CollectionGuide(rr, finger_specs, label, n_explorations,
+                                            steps_per_exp, cam_worker is not None)
             rr.send_blueprint(
-                build_collect_blueprint(finger_specs, has_camera=(cam_worker is not None)),
+                guide.layout if guide else build_collect_blueprint(finger_specs, has_camera=(cam_worker is not None)),
                 make_active=True,
                 make_default=True,
             )
+            if guide:
+                guide.listen()
             rr.set_time("session_s", duration=0.0)
             palette = [(68, 206, 188), (245, 180, 72), (120, 175, 255), (242, 102, 102)]
             for idx, (name, slug) in enumerate(finger_specs):
@@ -1575,17 +1593,40 @@ def run_collect_explore(
         recent_rows: List[Dict[str, object]] = []
         last_event = f"Start Exploration 1/{n_explorations}: [{plan[0][0]} · {plan[0][1].upper()}] {plan[0][2]}"
         print(f"  >> {last_event}")
-        announcer.speak(f"Exploration 1. {plan[0][2]}")
+        if guide and guide.bread:
+            last_event = "Place bread in view, then click Scan bread."
+        announcer.speak(last_event)
 
         def _update_explore_progress(t_sec: float) -> None:
             if rr is None:
                 return
             rr.set_time("session_s", duration=t_sec)
-            cur_reg, cur_act, cur_instr = plan[min(step_idx, steps_per_exp - 1)]
+            if collected >= total_target:
+                if guide:
+                    guide.paint(collected, "")
+                message = (
+                    f"## Collection complete · {collected}/{total_target} saved\n\n"
+                    f"**{n_explorations}/{n_explorations} rounds** · {rejected} retries · {zero_count} manual zeros\n\n"
+                    f"**Sample** `{sid}`\n\n**Saved locally** `{out_dir}`"
+                )
+                rr.log("collect/progress", rr.TextDocument(message, media_type="text/markdown"))
+                return
+            cur_reg, cur_act, cur_instr = plan[step_idx]
+            if guide:
+                note = last_event if last_event.startswith(("Rejected", "Contact too", "Zero")) else ""
+                guide.paint(collected, cur_instr, note)
             exp_id_cur = f"{sid}_exp{exp_idx + 1:02d}"
+            shown_label = label
+            if guide and guide.bread:
+                if guide.mesh is None:
+                    rr.log("collect/progress", rr.TextDocument(
+                        "## Automatic bread selection\n\nPlace the bread in view and select **Scan bread**. "
+                        f"The guide chooses the steps after the scan.\n\n**Sample** `{sid}`", media_type="text/markdown"))
+                    return
+                shown_label = f"{guide.detected_name} · {label}"
             checklist_lines = [
                 f"## Gen-4 Active Exploration Collector (`GOLD`)",
-                f"**Object:** `{label}` · **Sample:** `{sid}` · **Operator:** `{op_id}`",
+                f"**Object:** `{shown_label}` · **Sample:** `{sid}` · **Operator:** `{op_id}`",
                 f"**Exploration:** `{exp_idx + 1}/{n_explorations}` (`{exp_id_cur}`) · **Total:** `{collected}/{total_target}` · Rejected: `{rejected}`",
                 f"**Active Glove:** `{n_fingers} fingers` ({n_taxels_total} taxels · {n_taxels_total * 3} 3-axis ch)",
                 "",
@@ -1626,7 +1667,34 @@ def run_collect_explore(
         last_seqs = [-1] * len(workers)
         t0 = time.monotonic()
 
-        while collected < total_target:
+        while True:
+            if guide and guide.viewer_closed.is_set():
+                break
+            if collected == total_target:
+                print(f"\n[collect-explore] Complete! Saved {collected} touches for {sid} -> {out_dir}", flush=True)
+                announcer.speak(f"Collection complete. {collected} touches saved.")
+                if not guide:
+                    break
+                # Do not process touches or save any frames while changing specimens.
+                while not guide.viewer_closed.wait(.08):
+                    if guide.poll() == "next":
+                        break
+                if guide.viewer_closed.is_set():
+                    break
+                sid = f"{op_id}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid4().hex[:8]}"
+                collected = rejected = exp_idx = step_idx = zero_count = 0
+                recent_rows.clear()
+                in_contact = zeroing = zero_failed = False
+                release_start_t = None
+                was_active = dict.fromkeys(all_names, False)
+                latest_cam_bgr = ep_kf_start = ep_kf_peak = None
+                last_cam_seq = -1
+                rr.set_time("session_s", duration=time.monotonic() - t0)
+                guide.reset_sample()
+                last_event = guide.scan_message if guide.bread else "Release all fingers."
+                print(f"[collect-explore] New sample {sid}. {last_event}", flush=True)
+                announcer.speak(last_event)
+                _update_explore_progress(time.monotonic() - t0)
             for w in workers:
                 if w.error is not None:
                     raise RuntimeError(
@@ -1644,6 +1712,7 @@ def run_collect_explore(
 
             if cam_worker is not None:
                 c_seq, c_frame, _, _ = cam_worker.snapshot()
+                cam_worker.set_touch_active(in_contact)
                 if c_frame is not None and c_seq != last_cam_seq:
                     last_cam_seq = c_seq
                     latest_cam_bgr = c_frame
@@ -1654,6 +1723,60 @@ def run_collect_explore(
             if rr is not None:
                 rr.set_time("session_s", duration=t_now)
 
+            if guide:
+                action = guide.poll()
+                if action == "scan":
+                    in_contact = False
+                    release_start_t = None
+                    guide.scan(latest_cam_bgr)
+                    last_event = "Checking bread."
+                    _update_explore_progress(t_now)
+                if guide.finish_scan():
+                    if collected and label != guide.label:
+                        # A different family must not inherit the previous specimen's touches.
+                        sid = f"{guide.label}_{uuid4().hex[:12]}"
+                        print(f"[collect] Prior records retained. New sample: {sid}", flush=True)
+                        collected = rejected = exp_idx = step_idx = 0
+                        recent_rows.clear()
+                    label = guide.label
+                    plan = get_exploration_plan(label)
+                    steps_per_exp = len(plan)
+                    total_target = n_explorations * steps_per_exp
+                    guide.steps = steps_per_exp
+                    cur_reg, cur_act, cur_instr = plan[step_idx]
+                    is_slide_step = cur_act == "slide"
+                    last_event = guide.scan_message
+                    _update_explore_progress(t_now)
+                if action == "zero":
+                    zero.samples.clear()
+                    zeroing = True
+                    in_contact = False
+                    release_start_t = None
+                    guide.button("zero", "Hold still", enabled=False)
+                    guide.paint(collected, cur_instr, "Zeroing all fingers. Hold still in free air for one second.")
+                if zeroing:
+                    raw = {}
+                    for name, (worker, mod) in finger_binding.items():
+                        _, forces, dist = snaps[worker.board_idx]
+                        raw[name] = (forces.get(mod, (0., 0., 0.)), dist.get(mod, []))
+                    result = zero.sample(t_now, raw, any(w.snapshot_faults() for w in workers))
+                    if result is None:
+                        continue
+                    zeroing = False
+                    zero_failed = result != "OK"
+                    if zero_failed:
+                        last_event = "Zero failed. " + result + " Click Zero again."
+                    else:
+                        zero_count += 1
+                        tare_tracker = AutoTareTracker(all_names, enabled=auto_tare, tare_during_contact=False)
+                        last_event = "Zero complete. Continue this step." if guide.phase == "active" else "Zero complete."
+                    guide.button("zero", "Retry Zero" if zero_failed else "Zero  /  hands off")
+                    print("[collect]", last_event, flush=True)
+                    announcer.speak(last_event)
+                    _update_explore_progress(t_now)
+                if zero_failed:
+                    continue
+
             currently_active: List[str] = []
             frame_forces: Dict[str, Tuple[float, float, float]] = {}
             frame_pts: Dict[str, List[Tuple[int, int, int]]] = {}
@@ -1662,8 +1785,10 @@ def run_collect_explore(
                 w, raw_mod = finger_binding[name]
                 _, forces, dist = snaps[w.board_idx]
                 rfx, rfy, rfz = forces.get(raw_mod, (0.0, 0.0, 0.0))
-                fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                 pts = dist.get(raw_mod, [])
+                if zero.offsets:
+                    (rfx, rfy, rfz), pts = zero.apply(name, (rfx, rfy, rfz), pts)
+                fx, fy, fz = tare_tracker.apply(name, rfx, rfy, rfz, t_now, in_contact=in_contact)
                 frame_forces[name] = (fx, fy, fz)
                 frame_pts[name] = pts
                 # Allow gentler normal force threshold during surface-slide steps
@@ -1688,6 +1813,23 @@ def run_collect_explore(
                         log_finger_frame(rr, slug, coords_by_name[name], normals_by_name[name], m, pts, show_arrows=True)
                 was_active[name] = is_active
 
+            if guide:
+                if in_contact and t_now - contact_start_t > _COLLECT_LIMIT_S:
+                    fingers = ", ".join(n.split("-")[0] for n in currently_active)
+                    note = f"{fingers} active. Lift all fingers. If already clear, click Zero."
+                elif currently_active:
+                    note = "Contact detected. Release fully to finish this step."
+                else:
+                    note = last_event if last_event.startswith(("Rejected", "Contact too", "Zero")) else ""
+                previous = guide.phase
+                allowed = guide.accepts(bool(currently_active))
+                if previous == "release" and allowed:
+                    announcer.speak("Collection active. " + cur_instr)
+                    last_event = cur_instr
+                    _update_explore_progress(t_now)
+                guide.paint(collected, cur_instr, note)
+                if not allowed:
+                    continue
             if currently_active:
                 release_start_t = None
                 if not in_contact:
@@ -1765,6 +1907,9 @@ def run_collect_explore(
                         "region": cur_reg,
                         "action_type": cur_act,
                         "operator_id": op_id,
+                        "suggested_zone": exp_idx + 1 if guide and guide.mesh is not None else None,
+                        "manual_zero_count": zero_count,
+                        "vision_bread_type": guide.detected_name if guide and guide.bread else None,
                     },
                 )
                 collected += 1
@@ -1805,9 +1950,6 @@ def run_collect_explore(
                         announcer.speak("Now slide gently across the surface.")
                 _update_explore_progress(t_now)
 
-        if collected >= total_target:
-            print(f"\n[collect-explore] Complete! Saved {collected} touches ({n_explorations} explorations) -> {out_dir}")
-            announcer.speak(f"Active exploration collection complete! {n_explorations} explorations recorded for {label}.")
     except KeyboardInterrupt:
         print(f"\n[collect-explore] Stopped early ({collected}/{total_target} saved in {out_dir}).")
     finally:
@@ -1816,6 +1958,8 @@ def run_collect_explore(
             cam_worker.close()
         for w in workers:
             w.close()
+        if guide:
+            guide.close()
     return 0
 
 
